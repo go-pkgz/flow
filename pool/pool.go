@@ -1,7 +1,7 @@
 // Package pool implements simplified, single-stage flow.
 //
 // By default it runs with non-buffered channels and randomly distributed pool, i.e. incoming records send to one of
-// the workers randomly. User creates pool.Worker, activates it by calling Go, submits input data via Submit. Go method
+// the workers randomly. User creates pool.Workers with New, activates it by calling Go, submits input data via Submit. Go method
 // returns Cursor allowing retrieval of results one-by-one (with cursor.Next) or reading them all with cursor.All method.
 // Both cursor operation can be blocked as they read from the internal channel.
 //
@@ -103,7 +103,7 @@ type WorkerFn func(ctx context.Context, inpRec any, sender SenderFn, store Worke
 // SenderFn func called by worker code to publish results
 type SenderFn func(val any) error
 
-// CompleteFn processes input record inpRec and optionally sends response to respCh
+// CompleteFn called for each worker after its input channel closed and drained, with the store of this worker
 type CompleteFn func(ctx context.Context, store WorkerStore) error
 
 // New creates worker pool, can be activated once
@@ -289,7 +289,7 @@ func (p *Workers) flush(ctx context.Context, id int, ch chan any) (err error) {
 	return err
 }
 
-// Close pool. Has to be called by consumer as the indication of "all records submitted".
+// Close pool. Has to be called by producer as the indication of "all records submitted".
 // after this call poll can't be reused.
 func (p *Workers) Close() {
 	for _, ch := range p.workersCh {

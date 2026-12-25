@@ -33,7 +33,7 @@ running handlers gracefully and won't keep any goroutine running/leaking.
 
 ```go
 // ReaderHandler creates flow.Handler, reading strings from any io.Reader
-func ReaderHandler(reader io.Reader) Handler {
+func ReaderHandler(reader io.Reader) flow.Handler {
 	return func(ctx context.Context, ch chan any) (chan any, func() error) {
 		metrics := flow.GetMetrics(ctx) // metrics collects how many records read with "read" key.
 
@@ -51,7 +51,10 @@ func ReaderHandler(reader io.Reader) Handler {
 					return ctx.Err()
 				}
 			}
-			return errors.Wrap(scanner.Err(), "scanner failed")
+			if err := scanner.Err(); err != nil {
+				return fmt.Errorf("scanner failed: %w", err)
+			}
+			return nil
 		}
 		return readerCh, readerFn
 	}
@@ -66,8 +69,8 @@ _for complete example see [example](https://github.com/go-pkgz/flow/tree/master/
 // flow illustrates the use of a Flow for concurrent pipeline running each handler in separate goroutine.
 func ExampleFlow_flow() {
 
-	f := New() // create new empty Flow
-	f.Add(     // add handlers. Note: handlers can be added directly in New
+	f := flow.New() // create new empty Flow
+	f.Add(     // add handlers. Note: Add can be called multiple times
 
 		// first handler, generate 100 initial values.
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
@@ -92,7 +95,7 @@ func ExampleFlow_flow() {
 					f.Metrics().Inc("passed") // increment user-define metric "passed"
 
 					// send result to the next stage with flow.Send helper. Also checks for cancellation
-					if err := Send(ctx, out, val*rand.Int()); err != nil {
+					if err := flow.Send(ctx, out, val*rand.Int()); err != nil {
 						return err
 					}
 				}
@@ -139,9 +142,9 @@ func ExampleFlow_flow() {
 // illustrates the use of a Flow for concurrent pipeline running some handlers in parallel way.
 func ExampleFlow_parallel() {
 
-	f := New() // create new empty Flow
+	f := flow.New() // create new empty Flow
 
-	// make flow with mixed singles and parallel handlers and activate
+	// make flow with mixed singles and parallel handlers
 	f.Add(
 
 		// generate 100 initial values in single handler
@@ -172,8 +175,9 @@ func ExampleFlow_parallel() {
 			return out, runFn
 		}),
 
-		// print all numbers
+		// sum all numbers
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
+			out = make(chan any, 1)
 			runFn = func() error {
 				defer close(out)
 				sum := 0
@@ -186,12 +190,14 @@ func ExampleFlow_parallel() {
 					default:
 					}
 				}
-				fmt.Printf("all done, result=%d", sum)
+				out <- sum // send result
 				return nil
 			}
 			return out, runFn
 		},
 	)
+
+	f.Go() // activate flow
 
 	// wait for all handlers to complete
 	if err := f.Wait(); err == nil {

@@ -482,7 +482,7 @@ func collectorHandler(ctx context.Context, ch chan any) (chOut chan any, fnRun f
 func ExampleFlow_flow() {
 
 	f := New() // create new empty Flow
-	f.Add(     // add handlers. Note: handlers can be added directly in New
+	f.Add(     // add handlers. Note: Add can be called multiple times
 
 		// generate 100 initial values.
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
@@ -555,7 +555,7 @@ func ExampleFlow_parallel() {
 
 	f := New() // create new empty Flow
 
-	// make flow with mixed singles and parallel handlers and activate
+	// make flow with mixed singles and parallel handlers
 	f.Add(
 
 		// generate 100 initial values in single handler
@@ -587,8 +587,9 @@ func ExampleFlow_parallel() {
 			return out, runFn
 		}),
 
-		// print all numbers
+		// sum all numbers
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
+			out = make(chan any, 1)
 			runFn = func() error {
 				defer close(out)
 				sum := 0
@@ -601,12 +602,14 @@ func ExampleFlow_parallel() {
 					default:
 					}
 				}
-				fmt.Printf("all done, result=%d", sum)
+				out <- sum // send result
 				return nil
 			}
 			return out, runFn
 		},
 	)
+
+	f.Go() // activate flow
 
 	// wait for all handlers to complete
 	if err := f.Wait(); err == nil {
@@ -619,7 +622,7 @@ func ExampleFlow_fanOut() {
 
 	f := New() // create new empty Flow
 
-	f.Add( // add handlers. Note: handlers can be added directly in New
+	f.Add( // add handlers. Note: Add can be called multiple times
 
 		// generate 100 ones.
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
@@ -635,7 +638,7 @@ func ExampleFlow_fanOut() {
 		// each input number passed to both handlers. output channels from both handlers merged together.
 		f.FanOut(
 
-			// first handler picks odd numbers only and multiply by 2
+			// first handler picks even numbers only and multiply by 2
 			func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
 				out = make(chan any) // async handler makes its out channel
 				runFn = func() error {
@@ -645,7 +648,7 @@ func ExampleFlow_fanOut() {
 						if val%2 != 0 {
 							continue
 						}
-						f.Metrics().Inc("passed odd") // increment user-define metric "passed odd"
+						f.Metrics().Inc("passed even") // increment user-define metric "passed even"
 						select {
 						case out <- val * 2: // send result to the next stage
 						case <-ctx.Done(): // check for cancellation
@@ -657,7 +660,7 @@ func ExampleFlow_fanOut() {
 				return out, runFn
 			},
 
-			// second handler picks even numbers only and multiply by 3
+			// second handler picks odd numbers only and multiply by 3
 			func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
 				out = make(chan any) // async handler makes its out channel
 				runFn = func() error {
@@ -667,7 +670,7 @@ func ExampleFlow_fanOut() {
 						if val%2 == 0 {
 							continue
 						}
-						f.Metrics().Inc("passed even") // increment user-define metric "passed even"
+						f.Metrics().Inc("passed odd") // increment user-define metric "passed odd"
 						select {
 						case out <- val * 3: // send result to the next stage
 						case <-ctx.Done(): // check for cancellation
