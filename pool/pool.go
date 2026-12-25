@@ -58,13 +58,27 @@ type Workers struct {
 	ctx       context.Context
 	eg        *errgroup.Group
 
-	respCh chan response // results from workers, set by Go
+	respCh chan any  // results from workers, set by Go
+	errs   *errStore // the last error, for the cursor
 }
 
-// response wraps data and error
-type response struct {
-	value any   // the actual data
-	err   error // optional error
+// errStore keeps the last error of the pool for the cursor. Errors don't go to the results channel,
+// because a worker would wait there forever if nobody reads it any more, i.e. after a cancellation.
+type errStore struct {
+	lock sync.Mutex
+	err  error
+}
+
+func (s *errStore) set(err error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.err = err
+}
+
+func (s *errStore) get() error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.err
 }
 
 // WorkerStore defines interface for per-worker storage
@@ -177,8 +191,9 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 		return Cursor{}, errors.New("workers poll already activated")
 	}
 
-	respCh := make(chan response, p.resChanSize)
+	respCh := make(chan any, p.resChanSize)
 	p.respCh = respCh // keep the channel to allow Wait to drain results
+	p.errs = &errStore{}
 	p.ctx = context.WithValue(ctx, flow.MetricsContextKey, flow.NewMetrics())
 	var egCtx context.Context
 	p.eg, egCtx = errgroup.WithContext(ctx)
@@ -189,11 +204,14 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 				select {
 				case vv, ok := <-inCh:
 					if !ok { // input channel closed
+						if err := egCtx.Err(); err != nil { // submitted records may be dropped
+							return err
+						}
 						e := p.flush(wCtx, id, respCh)
 						if !p.continueOnError {
 							return e
 						}
-						return nil
+						return wCtx.Err() // canceled during the flush
 					}
 
 					// read from the input slice
@@ -203,18 +221,12 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 							if !p.continueOnError {
 								return e
 							}
-							respCh <- response{err: e}
+							p.errs.set(e)
 						}
 					}
 
-				case <-ctx.Done(): // parent context, passed by caller
-					respCh <- response{err: ctx.Err()}
-					return ctx.Err()
-				case <-egCtx.Done(): // worker context, set by errgroup
-					if !p.continueOnError {
-						return egCtx.Err()
-					}
-					return nil
+				case <-egCtx.Done(): // canceled by the caller, or by the errgroup after an error of another worker
+					return egCtx.Err()
 				}
 			}
 		}
@@ -234,12 +246,12 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 	go func() {
 		// wait for completion and close the response channel
 		if err := p.eg.Wait(); err != nil {
-			respCh <- response{err: err}
+			p.errs.set(err)
 		}
 		close(respCh)
 	}()
 
-	return Cursor{ch: respCh}, nil
+	return Cursor{ch: respCh, errs: p.errs}, nil
 }
 
 // Metrics returns all user-defined counters from context.
@@ -248,14 +260,14 @@ func (p *Workers) Metrics() *flow.Metrics {
 }
 
 // flush all records left in buffer to workers, called once for each worker
-func (p *Workers) flush(ctx context.Context, id int, ch chan response) (err error) {
+func (p *Workers) flush(ctx context.Context, id int, ch chan any) (err error) {
 	for _, v := range p.buf[id] {
 		if e := p.workerFn(ctx, v, p.sendResponseFn(ctx, ch), p.store[id]); e != nil {
 			err = fmt.Errorf("worker %d failed in flush: %w", id, e)
 			if !p.continueOnError {
 				return err
 			}
-			ch <- response{err: err}
+			p.errs.set(err)
 		}
 	}
 	p.buf[id] = p.buf[id][:0] // reset size to 0
@@ -299,10 +311,10 @@ func (p *Workers) Wait(ctx context.Context) error {
 }
 
 // sendResponseFn makes sender func used by worker with the given context and response channel
-func (p *Workers) sendResponseFn(ctx context.Context, respCh chan response) func(val any) error {
+func (p *Workers) sendResponseFn(ctx context.Context, respCh chan any) func(val any) error {
 	return func(val any) error {
 		select {
-		case respCh <- response{value: val}:
+		case respCh <- val:
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()

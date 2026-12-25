@@ -278,6 +278,53 @@ func TestPoolCanceled(t *testing.T) {
 	assert.EqualError(t, ctx.Err(), context.DeadlineExceeded.Error())
 }
 
+func TestPoolCanceledWithoutReader(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := New(4, func(_ context.Context, v any, sender SenderFn, _ WorkerStore) error { return sender(v) }, ContinueOnError)
+	cursor, err := p.Go(ctx)
+	require.NoError(t, err)
+	cancel()
+
+	select {
+	case _, ok := <-p.respCh: // closed when all workers are done
+		require.False(t, ok, "a worker waits for a reader")
+	case <-time.After(5 * time.Second):
+		t.Fatal("workers are still running")
+	}
+	assert.False(t, cursor.Next(context.Background(), new(any)))
+	assert.ErrorIs(t, cursor.Err(), context.Canceled)
+}
+
+func TestPoolCanceledWithDroppedRecords(t *testing.T) {
+	for i := range 100 { // the worker finds the input closed and the context canceled, any of them can win
+		var opts []Option
+		if i%2 == 0 {
+			opts = append(opts, ContinueOnError)
+		}
+		opts = append(opts, OnCompletion(func(context.Context, WorkerStore) error {
+			t.Error("completion called after the cancellation")
+			return nil
+		}))
+		started, release := make(chan struct{}), make(chan struct{})
+		p := New(1, func(context.Context, any, SenderFn, WorkerStore) error {
+			close(started)
+			<-release
+			return nil
+		}, opts...)
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := p.Go(ctx)
+		require.NoError(t, err)
+
+		p.Submit(1)
+		<-started
+		cancel()
+		p.Submit(2) // dropped, nobody reads it
+		p.Close()
+		close(release)
+		require.ErrorIs(t, p.Wait(context.Background()), context.Canceled)
+	}
+}
+
 func TestPoolError(t *testing.T) {
 	worker := func(ctx context.Context, v any, sender SenderFn, store WorkerStore) error {
 		Metrics(ctx).Inc("calls")

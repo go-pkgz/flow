@@ -17,12 +17,12 @@ func TestCursor_Next(t *testing.T) {
 		k3 []bool
 	}
 
-	c := Cursor{ch: make(chan response, 4)}
+	c := Cursor{ch: make(chan any, 4), errs: &errStore{}}
 
-	c.ch <- response{value: "12345"}
-	c.ch <- response{value: "abc"}
-	c.ch <- response{value: 1234.567}
-	c.ch <- response{value: structExample{k1: 12, k2: "abcd", k3: []bool{true, false}}}
+	c.ch <- "12345"
+	c.ch <- "abc"
+	c.ch <- 1234.567
+	c.ch <- structExample{k1: 12, k2: "abcd", k3: []bool{true, false}}
 	close(c.ch)
 
 	var s string
@@ -49,11 +49,11 @@ func TestCursor_Next(t *testing.T) {
 }
 
 func TestCursor_All(t *testing.T) {
-	c := Cursor{ch: make(chan response, 3)}
+	c := Cursor{ch: make(chan any, 3), errs: &errStore{}}
 
-	c.ch <- response{value: "12345"}
-	c.ch <- response{value: "abc"}
-	c.ch <- response{value: "xyz 0987"}
+	c.ch <- "12345"
+	c.ch <- "abc"
+	c.ch <- "xyz 0987"
 	close(c.ch)
 
 	res, err := c.All(context.Background())
@@ -66,11 +66,11 @@ func TestCursor_All(t *testing.T) {
 }
 
 func TestCursor_AllWithError(t *testing.T) {
-	c := Cursor{ch: make(chan response, 3)}
+	c := Cursor{ch: make(chan any, 3), errs: &errStore{}}
 
-	c.ch <- response{value: "12345"}
-	c.ch <- response{value: "abc", err: errors.New("failed")}
-	c.ch <- response{value: "xyz 0987"}
+	c.ch <- "12345"
+	c.errs.set(errors.New("failed"))
+	c.ch <- "xyz 0987"
 	close(c.ch)
 
 	res, err := c.All(context.Background())
