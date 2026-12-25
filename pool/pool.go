@@ -154,7 +154,7 @@ func (p *Workers) Submit(v any) {
 	id := rand.Intn(p.poolSize) //nolint gosec
 	if p.chunkFn != nil {
 		// chunked distribution
-		id = int(crc32.Checksum([]byte(p.chunkFn(v)), crc32.MakeTable(crc32.IEEE))) % p.poolSize
+		id = int(crc32.ChecksumIEEE([]byte(p.chunkFn(v))) % uint32(p.poolSize)) //nolint:gosec // no risk of overflow
 	}
 
 	if p.batchSize <= 1 {
@@ -208,10 +208,10 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 							return err
 						}
 						e := p.flush(wCtx, id, respCh)
-						if !p.continueOnError {
-							return e
+						if p.continueOnError && wCtx.Err() == nil {
+							return nil // the cursor returns the error
 						}
-						return wCtx.Err() // canceled during the flush
+						return e
 					}
 
 					// read from the input slice
@@ -272,10 +272,17 @@ func (p *Workers) flush(ctx context.Context, id int, ch chan any) (err error) {
 	}
 	p.buf[id] = p.buf[id][:0] // reset size to 0
 
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+
 	// call completeFn for given worker id
 	if p.completeFn != nil {
 		if e := p.completeFn(ctx, p.store[id]); e != nil {
 			err = fmt.Errorf("complete func for %d failed: %w", id, e)
+			if p.continueOnError { // the returned error is ignored
+				p.errs.set(err)
+			}
 		}
 	}
 

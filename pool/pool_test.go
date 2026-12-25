@@ -325,6 +325,67 @@ func TestPoolCanceledWithDroppedRecords(t *testing.T) {
 	}
 }
 
+func TestPoolCompletionErrorAfterCancel(t *testing.T) {
+	for name, opts := range map[string][]Option{"default": nil, "continue on error": {ContinueOnError}} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			opts := append(opts, OnCompletion(func(ctx context.Context, _ WorkerStore) error {
+				cancel()
+				<-ctx.Done()
+				return errors.New("failed")
+			}))
+			p := New(1, func(context.Context, any, SenderFn, WorkerStore) error { return nil }, opts...)
+			cursor, err := p.Go(ctx)
+			require.NoError(t, err)
+			p.Close()
+			_, err = cursor.All(context.Background())
+			require.EqualError(t, err, "complete func for 0 failed: failed")
+		})
+	}
+}
+
+// ownDone has a channel of its own, so contexts derived from it are canceled later, in another goroutine
+type ownDone struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c ownDone) Done() <-chan struct{} { return c.done }
+
+func (c ownDone) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func TestPoolCanceledDuringFlush(t *testing.T) {
+	for name, opts := range map[string][]Option{"fail fast": nil, "continue on error": {ContinueOnError}} {
+		t.Run(name, func(t *testing.T) {
+			started := make(chan struct{}, 2)
+			opts := append(opts, Batch(10), OnCompletion(func(context.Context, WorkerStore) error {
+				t.Error("completion called after the cancellation")
+				return nil
+			}))
+			p := New(1, func(ctx context.Context, _ any, _ SenderFn, _ WorkerStore) error {
+				started <- struct{}{}
+				<-ctx.Done()
+				return nil
+			}, opts...)
+			ctx := ownDone{Context: context.Background(), done: make(chan struct{})}
+			_, err := p.Go(ctx)
+			require.NoError(t, err)
+			p.Submit(1)
+			p.Close()
+			<-started // the batch is not full, the record is processed after Close
+			close(ctx.done)
+			require.ErrorIs(t, p.Wait(context.Background()), context.Canceled)
+		})
+	}
+}
+
 func TestPoolError(t *testing.T) {
 	worker := func(ctx context.Context, v any, sender SenderFn, store WorkerStore) error {
 		Metrics(ctx).Inc("calls")
@@ -394,6 +455,25 @@ func TestPoolErrorContinue(t *testing.T) {
 	t.Logf("%s", p.Metrics())
 	_, err = p.Go(context.Background())
 	assert.EqualError(t, err, "workers poll already activated")
+}
+
+func TestPoolCompletionError(t *testing.T) {
+	for name, options := range map[string][]Option{"default": nil, "continue on error": {ContinueOnError}} {
+		t.Run(name, func(t *testing.T) {
+			worker := func(_ context.Context, v any, sender SenderFn, _ WorkerStore) error { return sender(v) }
+			onCompletion := OnCompletion(func(context.Context, WorkerStore) error { return errors.New("failed") })
+			p := New(1, worker, append(options, onCompletion)...)
+			cursor, err := p.Go(context.Background())
+			require.NoError(t, err)
+			go func() {
+				p.Submit("line")
+				p.Close()
+			}()
+			vals, err := cursor.All(context.Background())
+			require.EqualError(t, err, "complete func for 0 failed: failed")
+			assert.Equal(t, []any{"line"}, vals)
+		})
+	}
 }
 
 func TestPoolSubmitConcurrent(t *testing.T) {
