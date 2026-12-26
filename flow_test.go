@@ -454,6 +454,149 @@ func TestFlowWithTimeout(t *testing.T) {
 	assert.True(t, atomic.LoadInt64(&processed) <= workers, "processed %d", atomic.LoadInt64(&processed))
 }
 
+func TestFlowParallelWaitsForWorkers(t *testing.T) {
+	release, returned := make(chan struct{}), make(chan struct{})
+	var finished atomic.Int32
+	worker := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			close(out) // the worker goes on after closing its output
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+				finished.Add(1)
+				return nil
+			}
+		}
+	}
+
+	f := New(Input(make(chan any)))
+	f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
+		ctx, cancel := context.WithCancel(ctx)
+		out, fn := f.Parallel(4, worker)(ctx, in)
+		return out, func() error {
+			defer cancel()
+			defer close(returned)
+			return fn()
+		}
+	})
+	f.Go()
+	_, ok := <-f.Channel()
+	require.False(t, ok, "the output doesn't wait for the workers")
+	select {
+	case <-returned:
+		t.Error("the function of Parallel returned before its workers")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, f.Wait())
+	assert.Equal(t, int32(4), finished.Load())
+}
+
+func TestFlowParallelCanceledWaitsForWorkers(t *testing.T) {
+	var sending sync.WaitGroup
+	sending.Add(2)
+	var finished atomic.Int32
+	worker := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			out <- 1 // taken by the merge, which then waits for a reader
+			sending.Done()
+			<-ctx.Done()
+			time.Sleep(20 * time.Millisecond)
+			finished.Add(1)
+			return nil
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := New(Context(ctx), Input(make(chan any)))
+	var finishedBefore int32 // number of workers finished before the function of Parallel
+	f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
+		out, fn := f.Parallel(2, worker)(ctx, in)
+		return out, func() error {
+			err := fn()
+			finishedBefore = finished.Load()
+			return err
+		}
+	})
+	f.Go()
+	sending.Wait()
+	cancel()
+	require.ErrorIs(t, f.Wait(), context.Canceled)
+	assert.Equal(t, int32(2), finishedBefore)
+}
+
+func TestFlowParallelTimeoutOfWrapper(t *testing.T) {
+	// ends only when the flow is canceled
+	source := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	tests := []struct {
+		name     string
+		worker   func(ctx context.Context, in, out chan any)
+		returned error // by the function of Parallel
+	}{
+		{name: "with records waiting for the next stage", worker: func(_ context.Context, in, out chan any) {
+			out <- 1 // taken by the merge, which then waits for a reader
+			<-in     // closed by the source
+			close(out)
+		}, returned: context.DeadlineExceeded},
+		{name: "before the outputs are closed", worker: func(ctx context.Context, in, out chan any) {
+			if CID(ctx) == 0 {
+				<-ctx.Done()
+				close(out)
+				return
+			}
+			close(out)
+			<-in // closed by the source
+		}},
+		{name: "after the outputs are closed", worker: func(_ context.Context, in, out chan any) {
+			close(out)
+			<-in // closed by the source
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := New()
+			var returned error
+			f.Add(source, func(ctx context.Context, in chan any) (chan any, func() error) {
+				ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+				out, fn := f.Parallel(2, func(ctx context.Context, in chan any) (chan any, func() error) {
+					out := make(chan any)
+					return out, func() error {
+						tt.worker(ctx, in, out)
+						return nil
+					}
+				})(ctx, in)
+				return out, func() error {
+					defer cancel()
+					returned = fn()
+					return ctx.Err()
+				}
+			})
+			f.Go()
+			done := make(chan error, 1)
+			go func() { done <- f.Wait() }()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, tt.returned, returned)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the timeout didn't stop the flow")
+			}
+		})
+	}
+}
+
 // merge blocks sending to the next stage until the flow canceled, the stage below never reads
 func TestFlowParallelCanceledOnMerge(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

@@ -94,6 +94,7 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 
 	return func(ctx context.Context, ch chan any) (chan any, func() error) {
 		outChs := make([]chan any, 0, concurrent)
+		registered := len(f.funcs)
 		for n := range concurrent {
 			ctxWithID := context.WithValue(ctx, CidContextKey, n) // put n as id to context for parallel handlers
 			out, fn := handler(ctxWithID, ch)                     // all parallel handlers read from the same lastCh
@@ -101,7 +102,25 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 			outChs = append(outChs, out)
 		}
 
-		return f.merge(ctx, outChs) // returns chan and mergeFn. will be registered in usual way, as all handlers do
+		waitWorkers := f.trackHandlers(f.funcs[registered:])
+		mergeCh, mergeFn := f.merge(ctx, outChs)
+		return mergeCh, func() error { // will be registered in usual way, as all handlers do
+			err := mergeFn()
+			done := make(chan struct{})
+			go func() {
+				waitWorkers() // a worker can keep reading after closing its output
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				// if only a wrapper canceled, its error may have to stop the flow before the workers can end
+				if f.ctx.Err() != nil {
+					<-done
+				}
+			}
+			return err
+		}
 	}
 }
 
