@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 )
 
@@ -15,7 +16,8 @@ type Cursor struct {
 
 // Next returns next result from the cursor, ok = false on completion.
 // For a nil result, Next sets the value pointed to by v to its zero value. Read into *any to distinguish nil
-// from an empty string.
+// from an empty string. A result that can't be assigned to v is dropped, with ok = false and the error in Err.
+// The pool keeps running then, so read on or cancel the context passed to Go to release its workers.
 // Any error saved internally and can be returned by Err call
 func (c *Cursor) Next(ctx context.Context, v any) bool {
 	select {
@@ -37,7 +39,12 @@ func (c *Cursor) Next(ctx context.Context, v any) bool {
 			dstValue.SetZero() // reflect has no value for nil, Set would panic
 			return true
 		}
-		dstValue.Set(reflect.ValueOf(val))
+		srcValue := reflect.ValueOf(val)
+		if !srcValue.Type().AssignableTo(dstValue.Type()) {
+			c.err = fmt.Errorf("can't store result of type %s in %s", srcValue.Type(), dstValue.Type())
+			return false
+		}
+		dstValue.Set(srcValue)
 		return ok
 	case <-ctx.Done():
 		c.err = ctx.Err()
