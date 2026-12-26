@@ -191,50 +191,14 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 		return Cursor{}, errors.New("workers poll already activated")
 	}
 
-	respCh := make(chan any, p.resChanSize)
-	p.respCh = respCh // keep the channel to allow Wait to drain results
+	p.respCh = make(chan any, p.resChanSize)
 	p.errs = &errStore{}
 	p.ctx = context.WithValue(ctx, flow.MetricsContextKey, flow.NewMetrics())
 	var egCtx context.Context
 	p.eg, egCtx = errgroup.WithContext(p.ctx)
-	worker := func(id int, inCh chan []any) func() error {
-		return func() error {
-			wCtx := context.WithValue(egCtx, widContextKey, id) // an error of another worker cancels it too
-			for {
-				select {
-				case vv, ok := <-inCh:
-					if !ok { // input channel closed
-						if err := egCtx.Err(); err != nil { // submitted records may be dropped
-							return err
-						}
-						e := p.flush(wCtx, id, respCh)
-						if p.continueOnError && wCtx.Err() == nil {
-							return nil // the cursor returns the error
-						}
-						return e
-					}
 
-					// read from the input slice
-					for _, v := range vv {
-						if err := p.workerFn(wCtx, v, p.sendResponseFn(wCtx, respCh), p.store[id]); err != nil {
-							e := fmt.Errorf("worker %d failed: %w", id, err)
-							if !p.continueOnError {
-								return e
-							}
-							p.errs.set(e)
-						}
-					}
-
-				case <-egCtx.Done(): // canceled by the caller, or by the errgroup after an error of another worker
-					return egCtx.Err()
-				}
-			}
-		}
-	}
-
-	// start all goroutines
-	for i := 0; i < p.poolSize; i++ {
-		p.eg.Go(worker(i, p.workersCh[i]))
+	for id := range p.poolSize {
+		p.eg.Go(func() error { return p.runWorker(egCtx, id) })
 	}
 
 	go func() {
@@ -248,10 +212,10 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 		if err := p.eg.Wait(); err != nil {
 			p.errs.set(err)
 		}
-		close(respCh)
+		close(p.respCh)
 	}()
 
-	return Cursor{ch: respCh, errs: p.errs}, nil
+	return Cursor{ch: p.respCh, errs: p.errs}, nil
 }
 
 // Metrics returns all user-defined counters from context.
@@ -259,33 +223,62 @@ func (p *Workers) Metrics() *flow.Metrics {
 	return Metrics(p.ctx)
 }
 
-// flush all records left in buffer to workers, called once for each worker
-func (p *Workers) flush(ctx context.Context, id int, ch chan any) (err error) {
-	for _, v := range p.buf[id] {
-		if e := p.workerFn(ctx, v, p.sendResponseFn(ctx, ch), p.store[id]); e != nil {
-			recErr := fmt.Errorf("worker %d failed in flush: %w", id, e)
+func (p *Workers) runWorker(ctx context.Context, id int) error {
+	ctx = context.WithValue(ctx, widContextKey, id)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case batch, ok := <-p.workersCh[id]:
+			if !ok {
+				return p.flush(ctx, id)
+			}
+			if err := p.runBatch(ctx, id, batch, ""); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (p *Workers) runBatch(ctx context.Context, id int, batch []any, where string) error {
+	out := p.respCh
+	send := func(v any) error { return flow.Send(ctx, out, v) }
+	for _, v := range batch {
+		if err := p.workerFn(ctx, v, send, p.store[id]); err != nil {
+			err = fmt.Errorf("worker %d failed%s: %w", id, where, err)
 			if !p.continueOnError {
-				return recErr
+				return err
 			}
-			p.errs.set(recErr) // the cursor returns the error
+			p.errs.set(err) // only the cursor reports record errors in continue mode
 		}
 	}
-	p.buf[id] = p.buf[id][:0] // reset size to 0
+	return nil
+}
 
-	if e := ctx.Err(); e != nil {
-		return e
+// flush processes the last partial batch before calling the worker's completion function.
+func (p *Workers) flush(ctx context.Context, id int) error {
+	if err := ctx.Err(); err != nil { // closed input can win the select over cancellation
+		return err
 	}
+	if err := p.runBatch(ctx, id, p.buf[id], " in flush"); err != nil {
+		return err
+	}
+	p.buf[id] = p.buf[id][:0]
 
-	// call completeFn for given worker id
-	if p.completeFn != nil {
-		if e := p.completeFn(ctx, p.store[id]); e != nil {
-			err = fmt.Errorf("complete func for %d failed: %w", id, e)
-			if p.continueOnError { // the returned error is ignored
-				p.errs.set(err)
-			}
+	if err := ctx.Err(); err != nil || p.completeFn == nil {
+		return err
+	}
+	err := p.completeFn(ctx, p.store[id])
+	if err == nil {
+		return nil
+	}
+	err = fmt.Errorf("complete func for %d failed: %w", id, err)
+	if p.continueOnError {
+		p.errs.set(err)
+		if ctx.Err() == nil {
+			return nil
 		}
 	}
-
 	return err
 }
 
@@ -317,32 +310,13 @@ func (p *Workers) Wait(ctx context.Context) error {
 	}
 }
 
-// sendResponseFn makes sender func used by worker with the given context and response channel
-func (p *Workers) sendResponseFn(ctx context.Context, respCh chan any) func(val any) error {
-	return func(val any) error {
-		select {
-		case respCh <- val:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
 // Metrics return set of metrics from the context
 func Metrics(ctx context.Context) *flow.Metrics {
-	res, ok := ctx.Value(flow.MetricsContextKey).(*flow.Metrics)
-	if !ok {
-		return flow.NewMetrics()
-	}
-	return res
+	return flow.GetMetrics(ctx)
 }
 
 // WorkerID returns worker ID from the context
 func WorkerID(ctx context.Context) int {
-	cid, ok := ctx.Value(widContextKey).(int)
-	if !ok { // for non-parallel won't have any
-		cid = 0
-	}
-	return cid
+	id, _ := ctx.Value(widContextKey).(int)
+	return id
 }

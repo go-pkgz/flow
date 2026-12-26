@@ -108,79 +108,77 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 // FanOut runs all handlers against common input channel and results go to common output channel.
 // This will broadcast each record to multiple handlers and each may process it in different way.
 func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
-
-	// handlers params split as head handler and tail handlers. This is done just to prevent empty list of handlers
-	// to be passed and ensure at least one handler.
-
 	if len(handlers) == 0 {
 		return handler
 	}
 
 	return func(ctx context.Context, ch chan any) (chan any, func() error) {
+		all := append([]Handler{handler}, handlers...) // Parallel invokes this once per worker
+		inChs := make([]chan any, len(all))
+		outChs := make([]chan any, len(all))
 
-		all := append([]Handler{handler}, handlers...) // add head handler to head, called once per worker by Parallel
 		registered := len(f.funcs)
-
-		inChs := make([]chan any, len(all))  // input channels for forked input from ch
-		outChs := make([]chan any, len(all)) // output channels for merging
-
-		for i := range all {
-			inChs[i] = make(chan any, f.fanoutBuffer)             // buffered to allow async readers
-			ctxWithID := context.WithValue(ctx, CidContextKey, i) // keep i as ID for handler in context
-			out, fn := all[i](ctxWithID, inChs[i])                // handle forked input
-			f.funcs = append(f.funcs, fn)                         // register runnable with flow executor
-			outChs[i] = out                                       // collect all output channels
+		for i, h := range all {
+			inChs[i] = make(chan any, f.fanoutBuffer)
+			out, fn := h(context.WithValue(ctx, CidContextKey, i), inChs[i])
+			f.funcs = append(f.funcs, fn)
+			outChs[i] = out
 		}
 
-		var running sync.WaitGroup // all runnable functions of the handlers
-		for i, fn := range f.funcs[registered:] {
-			if fn == nil {
-				continue
-			}
-			running.Add(1)
-			f.funcs[registered+i] = func() error {
-				defer running.Done()
-				return fn()
-			}
-		}
-
-		// broadcast every record from input channel ch to multiple, forked channels
+		// include workers registered by nested handlers such as Parallel
+		waitHandlers := trackHandlers(f.funcs[registered:])
 		f.fanouts.Add(1)
-		go func() {
-			defer f.fanouts.Done()
-			defer func() {
-				for _, in := range inChs {
-					close(in)
-				}
-			}()
+		go f.broadcast(ctx, ch, inChs)
 
-			for {
-				select {
-				case e, ok := <-ch:
-					if !ok {
-						return
-					}
-					// blocked, but buffered to allow async (optional) iteration
-					for _, in := range inChs {
-						if err := Send(ctx, in, e); err != nil {
-							return
-						}
-					}
-				case <-ctx.Done(): // ch may stay open after an error
-					return
-				}
-			}
-		}()
-
-		// returned merged chan and function will be registered in usual way, as all handlers do
 		mergeCh, mergeFn := f.merge(ctx, outChs)
 		return mergeCh, func() error {
 			err := mergeFn()
-			running.Wait() // a handler may close its output long before the end of its input, or stop later than the merge
+			waitHandlers() // a handler can keep reading after closing its output
 			if err != nil {
 				return err
 			}
 			return ctx.Err() // the handlers may take a cancellation for the end of input
+		}
+	}
+}
+
+// trackHandlers wraps the runnable functions in place and returns a wait function.
+func trackHandlers(fns []func() error) func() {
+	var running sync.WaitGroup
+	for i, fn := range fns {
+		if fn == nil {
+			continue
+		}
+		running.Add(1)
+		fns[i] = func() error {
+			defer running.Done()
+			return fn()
+		}
+	}
+	return running.Wait
+}
+
+func (f *Flow) broadcast(ctx context.Context, src chan any, inputs []chan any) {
+	defer f.fanouts.Done()
+	defer func() {
+		for _, in := range inputs {
+			close(in)
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done(): // the source may stay open after an error
+			return
+		case e, ok := <-src:
+			if !ok {
+				return
+			}
+			for _, in := range inputs {
+				if err := Send(ctx, in, e); err != nil {
+					return
+				}
+			}
 		}
 	}
 }
@@ -241,10 +239,7 @@ func (f *Flow) merge(ctx context.Context, chs []chan any) (mergeCh chan any, mer
 // CID returns concurrentID set by parallel wrapper
 // The only use for cid is to alo some indication/logging.
 func CID(ctx context.Context) int {
-	cid, ok := ctx.Value(CidContextKey).(int)
-	if !ok { // for non-parallel won't have any
-		cid = 0
-	}
+	cid, _ := ctx.Value(CidContextKey).(int)
 	return cid
 }
 

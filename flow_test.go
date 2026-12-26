@@ -313,6 +313,41 @@ func TestFlowFanOutStops(t *testing.T) {
 		assert.Equal(t, int32(200), received.Load())
 	})
 
+	t.Run("after a nested Parallel worker finishes with its output already closed", func(t *testing.T) {
+		release, finished := make(chan struct{}), make(chan any)
+		worker := func(ctx context.Context, _ chan any) (chan any, func() error) {
+			out := make(chan any)
+			return out, func() error {
+				close(out)
+				if CID(ctx) == 1 {
+					<-release
+					close(finished)
+				}
+				return nil
+			}
+		}
+
+		in := make(chan any)
+		close(in)
+		f := New()
+		out, run := f.FanOut(f.Parallel(2, worker), passthrough)(f.ctx, in)
+		f.Go()
+		go func() {
+			select {
+			case <-out: // the merge is done, the nested worker can finish
+			case <-time.After(5 * time.Second):
+				t.Error("merged output is still open")
+			}
+			time.Sleep(20 * time.Millisecond) // run returns in this time if it does not wait for the worker
+			close(release)
+		}()
+
+		err := run()
+		requireClosed(t, finished) // check FanOut itself before Wait joins all workers
+		require.NoError(t, err)
+		require.NoError(t, f.Wait())
+	})
+
 	t.Run("after all handlers have finished early", func(t *testing.T) {
 		var handlerInput chan any
 		done := func(_ context.Context, in chan any) (chan any, func() error) {

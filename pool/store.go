@@ -26,54 +26,26 @@ func (l *localStore) Get(key string) (any, bool) {
 
 // GetInt value for a given key. If not found returns 0
 func (l *localStore) GetInt(key string) int {
-	val, ok := l.Get(key)
-	if !ok {
-		return 0
-	}
-	res, ok := val.(int)
-	if !ok {
-		return 0
-	}
-	return res
+	val, _ := l.data[key].(int)
+	return val
 }
 
 // GetFloat value for a given key. If not found returns 0
 func (l *localStore) GetFloat(key string) float64 {
-	val, ok := l.Get(key)
-	if !ok {
-		return 0
-	}
-	res, ok := val.(float64)
-	if !ok {
-		return 0
-	}
-	return res
+	val, _ := l.data[key].(float64)
+	return val
 }
 
 // GetString value for a given key. If not found returns empty string
 func (l *localStore) GetString(key string) string {
-	val, ok := l.Get(key)
-	if !ok {
-		return ""
-	}
-	res, ok := val.(string)
-	if !ok {
-		return ""
-	}
-	return res
+	val, _ := l.data[key].(string)
+	return val
 }
 
 // GetBool value for a given key. If not found returns false
 func (l *localStore) GetBool(key string) bool {
-	val, ok := l.Get(key)
-	if !ok {
-		return false
-	}
-	res, ok := val.(bool)
-	if !ok {
-		return false
-	}
-	return res
+	val, _ := l.data[key].(bool)
+	return val
 }
 
 // Keys returns list of all keys
