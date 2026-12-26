@@ -230,6 +230,61 @@ func TestFlowFanOutStops(t *testing.T) {
 		require.ErrorIs(t, f.Wait(), context.Canceled)
 	})
 
+	t.Run("after a cancellation, with handlers that return no error for it", func(t *testing.T) {
+		untilDone := func(ctx context.Context, _ chan any) (chan any, func() error) {
+			out := make(chan any)
+			return out, func() error {
+				defer close(out)
+				<-ctx.Done()
+				return nil
+			}
+		}
+		for range 1000 { // the handlers can finish before or after the copying of the input
+			ctx, cancel := context.WithCancel(context.Background())
+			f := New(Context(ctx), Input(make(chan any)))
+			f.Add(f.FanOut(untilDone, untilDone))
+			f.Go()
+			cancel()
+			require.ErrorIs(t, f.Wait(), context.Canceled)
+		}
+	})
+
+	t.Run("after a cancellation, not before the handlers", func(t *testing.T) {
+		var sending sync.WaitGroup
+		sending.Add(2)
+		var finished atomic.Int32
+		slow := func(ctx context.Context, _ chan any) (chan any, func() error) {
+			out := make(chan any)
+			return out, func() error {
+				defer close(out)
+				out <- 1 // taken by the merge, which then waits for a reader
+				sending.Done()
+				<-ctx.Done()
+				time.Sleep(20 * time.Millisecond)
+				finished.Add(1)
+				return nil
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := New(Context(ctx), Input(make(chan any)))
+		var finishedBefore int32 // number of handlers finished before the function of FanOut
+		f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
+			out, fn := f.FanOut(slow, slow)(ctx, in)
+			return out, func() error {
+				err := fn()
+				finishedBefore = finished.Load()
+				return err
+			}
+		})
+		f.Go()
+		sending.Wait()
+		cancel()
+		require.ErrorIs(t, f.Wait(), context.Canceled)
+		assert.Equal(t, int32(2), finishedBefore)
+	})
+
 	t.Run("after a timeout of a wrapping handler", func(t *testing.T) {
 		f := New(Input(make(chan any)))
 		f.Add(withTimeout(10*time.Millisecond, f.FanOut(passthrough, passthrough)))

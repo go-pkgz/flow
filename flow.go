@@ -22,7 +22,6 @@ import (
 	"context"
 	"log"
 	"sync"
-	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -146,7 +145,6 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 		}
 
 		// broadcast every record from input channel ch to multiple, forked channels
-		var inputCut atomic.Bool // set if a cancellation stopped it before the end of the input
 		f.fanouts.Add(1)
 		go func() {
 			defer f.fanouts.Done()
@@ -165,12 +163,10 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 					// blocked, but buffered to allow async (optional) iteration
 					for _, in := range inChs {
 						if err := Send(ctx, in, e); err != nil {
-							inputCut.Store(true)
 							return
 						}
 					}
 				case <-ctx.Done(): // ch may stay open after an error
-					inputCut.Store(true)
 					return
 				}
 			}
@@ -179,14 +175,12 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 		// returned merged chan and function will be registered in usual way, as all handlers do
 		mergeCh, mergeFn := f.merge(ctx, outChs)
 		return mergeCh, func() error {
-			if err := mergeFn(); err != nil {
+			err := mergeFn()
+			running.Wait() // a handler may close its output long before the end of its input, or stop later than the merge
+			if err != nil {
 				return err
 			}
-			running.Wait()       // a handler may close its output long before the end of its input
-			if inputCut.Load() { // the handlers take the closed channel for the end of input
-				return ctx.Err()
-			}
-			return nil
+			return ctx.Err() // the handlers may take a cancellation for the end of input
 		}
 	}
 }
