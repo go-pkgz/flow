@@ -436,6 +436,79 @@ func TestPoolError(t *testing.T) {
 	assert.EqualError(t, err, "workers poll already activated")
 }
 
+// a worker could block forever after an error of another one
+func TestPoolErrorStopsOtherWorkers(t *testing.T) {
+	const failing, waiting = "a", "d"
+	run := func(t *testing.T, wait WorkerFn, opts ...Option) (p *Workers, cursor Cursor) {
+		t.Helper()
+		started := make(chan struct{})
+		p = New(2, func(ctx context.Context, v any, sender SenderFn, store WorkerStore) error {
+			if v == failing {
+				<-started
+				return errors.New("failed")
+			}
+			close(started)
+			return wait(ctx, v, sender, store)
+		}, append(opts, ChunkFn(func(v any) string { return v.(string) }))...)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		cursor, err := p.Go(ctx)
+		require.NoError(t, err)
+		p.Submit(waiting)
+		p.Submit(failing)
+		p.Close()
+		return p, cursor
+	}
+	withTimeout := func(t *testing.T) context.Context {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	untilDone := func(ctx context.Context, _ any, _ SenderFn, _ WorkerStore) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	t.Run("waiting for the context, with Wait", func(t *testing.T) {
+		p, _ := run(t, untilDone)
+		require.ErrorContains(t, p.Wait(withTimeout(t)), "failed: failed")
+	})
+
+	t.Run("waiting for the context, with the cursor", func(t *testing.T) {
+		_, cursor := run(t, untilDone)
+		_, err := cursor.All(withTimeout(t))
+		require.ErrorContains(t, err, "failed: failed")
+	})
+
+	t.Run("sending a result nobody reads", func(t *testing.T) {
+		sent := make(chan error, 1)
+		p, _ := run(t, func(_ context.Context, v any, sender SenderFn, _ WorkerStore) error {
+			err := sender(v)
+			sent <- err
+			return err
+		})
+		select {
+		case err := <-sent:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-withTimeout(t).Done():
+			t.Fatal("sender is still blocked")
+		}
+		require.ErrorContains(t, p.Wait(withTimeout(t)), "failed: failed")
+	})
+
+	t.Run("without completion", func(t *testing.T) {
+		p, _ := run(t, func(ctx context.Context, _ any, _ SenderFn, _ WorkerStore) error {
+			<-ctx.Done()
+			return nil
+		}, Batch(10), OnCompletion(func(context.Context, WorkerStore) error {
+			t.Error("completion called after an error of another worker")
+			return nil
+		}))
+		require.ErrorContains(t, p.Wait(withTimeout(t)), "failed in flush: failed")
+	})
+}
+
 func TestPoolErrorContinue(t *testing.T) {
 
 	worker := func(ctx context.Context, v any, sender SenderFn, store WorkerStore) error {

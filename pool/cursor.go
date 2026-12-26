@@ -14,6 +14,8 @@ type Cursor struct {
 }
 
 // Next returns next result from the cursor, ok = false on completion.
+// For a nil result, Next sets the value pointed to by v to its zero value. Read into *any to distinguish nil
+// from an empty string.
 // Any error saved internally and can be returned by Err call
 func (c *Cursor) Next(ctx context.Context, v any) bool {
 	select {
@@ -31,6 +33,10 @@ func (c *Cursor) Next(ctx context.Context, v any) bool {
 			return false
 		}
 		dstValue := reflect.Indirect(rv)
+		if val == nil {
+			dstValue.SetZero() // reflect has no value for nil, Set would panic
+			return true
+		}
 		dstValue.Set(reflect.ValueOf(val))
 		return ok
 	case <-ctx.Done():

@@ -230,7 +230,7 @@ Worker function passed by user and runs in multiple workers (goroutines) concurr
 This is the function: `type WorkerFn func(ctx context.Context, inpRec any, sender SenderFn, store WorkerStore) error`
 
 It takes `inp` parameter, does the job and optionally send result(s) with `SenderFn` to the common results channel. 
-Error will terminate all workers unless `ContinueOnError` set.
+Error will terminate all workers and cancel their context unless `ContinueOnError` set.
 
 Note: `workerFn` can be stateful, collect anything it needs and sends 0 or more results by calling `SenderFn` one or more times.
  

@@ -196,10 +196,10 @@ func (p *Workers) Go(ctx context.Context) (Cursor, error) {
 	p.errs = &errStore{}
 	p.ctx = context.WithValue(ctx, flow.MetricsContextKey, flow.NewMetrics())
 	var egCtx context.Context
-	p.eg, egCtx = errgroup.WithContext(ctx)
+	p.eg, egCtx = errgroup.WithContext(p.ctx)
 	worker := func(id int, inCh chan []any) func() error {
 		return func() error {
-			wCtx := context.WithValue(p.ctx, widContextKey, id)
+			wCtx := context.WithValue(egCtx, widContextKey, id) // an error of another worker cancels it too
 			for {
 				select {
 				case vv, ok := <-inCh:

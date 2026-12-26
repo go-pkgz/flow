@@ -48,6 +48,24 @@ func TestCursor_Next(t *testing.T) {
 	assert.False(t, next)
 }
 
+func TestCursor_NilResult(t *testing.T) {
+	c := Cursor{ch: make(chan any, 5), errs: &errStore{}}
+	for _, v := range []any{"12345", nil, nil, "abc", nil} {
+		c.ch <- v
+	}
+	close(c.ch)
+
+	var s string
+	require.True(t, c.Next(context.Background(), &s))
+	assert.Equal(t, "12345", s)
+	require.True(t, c.Next(context.Background(), &s))
+	assert.Empty(t, s)
+
+	res, err := c.All(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []any{nil, "abc", nil}, res)
+}
+
 func TestCursor_All(t *testing.T) {
 	c := Cursor{ch: make(chan any, 3), errs: &errStore{}}
 
