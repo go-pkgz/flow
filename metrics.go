@@ -27,7 +27,7 @@ type contextKey string
 const MetricsContextKey contextKey = "metrics"
 
 // CidContextKey used as concurrentID key in ctx. It doesn't do anything magical, just represents a special
-// case metric set by flow internally. Flow sets cid to indicate which of parallel handlers is processing data subset.
+// case metric set by Parallel and FanOut, see CID for its value.
 const CidContextKey contextKey = "cid"
 
 // NewMetrics makes thread-safe map to collect any counts/metrics

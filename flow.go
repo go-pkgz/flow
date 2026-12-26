@@ -126,7 +126,7 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 		}
 
 		// include workers registered by nested handlers such as Parallel
-		waitHandlers := trackHandlers(f.funcs[registered:])
+		waitHandlers := f.trackHandlers(f.funcs[registered:])
 		f.fanouts.Add(1)
 		go f.broadcast(ctx, ch, inChs)
 
@@ -143,7 +143,7 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 }
 
 // trackHandlers wraps the runnable functions in place and returns a wait function.
-func trackHandlers(fns []func() error) func() {
+func (f *Flow) trackHandlers(fns []func() error) func() {
 	var running sync.WaitGroup
 	for i, fn := range fns {
 		if fn == nil {
@@ -236,7 +236,8 @@ func (f *Flow) merge(ctx context.Context, chs []chan any) (mergeCh chan any, mer
 	return mergeCh, mergeFn
 }
 
-// CID returns concurrentID set by parallel wrapper
+// CID returns the ID set by the innermost Parallel (worker number) or FanOut (handler index), 0 if there is none.
+// Parallel with one worker and FanOut with one handler don't set it.
 // The only use for cid is to alo some indication/logging.
 func CID(ctx context.Context) int {
 	cid, _ := ctx.Value(CidContextKey).(int)

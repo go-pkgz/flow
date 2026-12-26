@@ -137,7 +137,7 @@ func New(poolSize int, workerFn WorkerFn, options ...Option) *Workers {
 	for id := 0; id < poolSize; id++ {
 		res.workersCh[id] = make(chan []any, res.workerChanSize)
 		if res.batchSize > 1 {
-			res.buf[id] = make([]any, 0, poolSize)
+			res.buf[id] = make([]any, 0, min(poolSize, res.batchSize))
 		}
 		res.store[id] = NewLocalStore()
 	}
