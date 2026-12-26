@@ -240,6 +240,33 @@ func TestPoolWaitReturnsWorkerError(t *testing.T) {
 	assert.EqualError(t, p.Wait(ctx), "worker 0 failed: some error")
 }
 
+func TestPoolBatchError(t *testing.T) {
+	recordErr := errors.New("bad record")
+	for _, tt := range []struct {
+		size int
+		want string
+	}{
+		{1, "worker 1 failed: bad record"},
+		{10, "worker 1 failed in flush: bad record"},
+	} {
+		t.Run(strconv.Itoa(tt.size), func(t *testing.T) {
+			worker := func(ctx context.Context, _ any, _ SenderFn, _ WorkerStore) error {
+				assert.Equal(t, 1, WorkerID(ctx))
+				return recordErr
+			}
+			p := New(2, worker, Batch(tt.size), ContinueOnError, ChunkFn(func(v any) string { return v.(string) }))
+			cursor, err := p.Go(context.Background())
+			require.NoError(t, err)
+			p.Submit("a") // routed to worker 1
+			p.Close()
+
+			_, err = cursor.All(context.Background())
+			require.EqualError(t, err, tt.want)
+			require.ErrorIs(t, err, recordErr)
+		})
+	}
+}
+
 func TestPoolWaitNotActivated(t *testing.T) {
 	p := New(1, func(ctx context.Context, v any, sender SenderFn, store WorkerStore) error { return nil })
 	assert.EqualError(t, p.Wait(context.Background()), "workers poll not activated")
@@ -375,6 +402,33 @@ func (c ownDone) Err() error {
 		return context.Canceled
 	default:
 		return nil
+	}
+}
+
+func TestPoolCanceledBeforeFlush(t *testing.T) {
+	for range 20 { // the closed input and the cancellation are ready together, select takes either
+		started, release := make(chan struct{}), make(chan struct{})
+		var processed []any
+		p := New(1, func(_ context.Context, v any, _ SenderFn, _ WorkerStore) error {
+			if len(processed) == 0 {
+				close(started)
+				<-release
+			}
+			processed = append(processed, v)
+			return nil
+		}, Batch(2))
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := p.Go(ctx)
+		require.NoError(t, err)
+		p.Submit(1)
+		p.Submit(2)
+		<-started
+		p.Submit(3) // stays in the buffer
+		cancel()
+		p.Close()
+		close(release)
+		require.ErrorIs(t, p.Wait(context.Background()), context.Canceled)
+		require.Equal(t, []any{1, 2}, processed)
 	}
 }
 
