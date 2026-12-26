@@ -57,17 +57,22 @@ func lineSplitHandler(ctx context.Context, ch chan any) (chan any, func() error)
 
 			lines := 0
 			scanner := bufio.NewScanner(fh)
+			var sendErr error
 			for scanner.Scan() {
-				if err = flow.Send(ctx, lineCh, scanner.Text()); err != nil {
-					return ctx.Err()
+				if sendErr = flow.Send(ctx, lineCh, scanner.Text()); sendErr != nil {
+					break
 				}
 				lines++
 			}
 
-			metrics.Add("lines", lines)
-
-			if e := fh.Close(); e != nil {
+			if sendErr == nil {
+				metrics.Add("lines", lines)
+			}
+			if err := fh.Close(); err != nil {
 				log.Printf("failed to close %s, %v", fname, err)
+			}
+			if sendErr != nil {
+				return sendErr
 			}
 
 			log.Printf("file reader completed for %s, read %d lines (total %d)", fname, lines, metrics.Get("lines"))
