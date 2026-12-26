@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFlowWithAdd(t *testing.T) {
@@ -115,6 +117,229 @@ func TestFlowWithFanOutAndParallel(t *testing.T) {
 
 	assert.Equal(t, 100*2, f.Metrics().Get("iters"))
 	t.Log(f.Metrics())
+}
+
+func TestFlowParallelFanOut(t *testing.T) {
+	var lock sync.Mutex
+	received := map[string]int{} // number of deliveries by handler and record
+	counter := func(name string) Handler {
+		return func(ctx context.Context, in chan any) (chan any, func() error) {
+			out := make(chan any)
+			return out, func() error {
+				defer close(out)
+				for e := range in {
+					lock.Lock()
+					received[fmt.Sprintf("%s %v", name, e)]++
+					lock.Unlock()
+					if err := Send(ctx, out, e); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		}
+	}
+
+	f := New()
+	f.Add(seedHandler, f.Parallel(4, f.FanOut(counter("a"), counter("b"))), collectorHandler)
+	f.Go()
+	require.NoError(t, f.Wait())
+	assert.Equal(t, 5050*2, <-f.Channel())
+	assert.Len(t, received, 100*2)
+	for k, n := range received {
+		assert.Equal(t, 1, n, "deliveries of %q", k)
+	}
+}
+
+func TestFlowFanOutStops(t *testing.T) {
+	// the usual handler, a closed input is the end of data for it
+	passthrough := func(ctx context.Context, in chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			for e := range in {
+				if err := Send(ctx, out, e); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+
+	// closes its output at the start and counts the records
+	var received atomic.Int32
+	sink := func(_ context.Context, in chan any) (chan any, func() error) {
+		out := make(chan any)
+		close(out)
+		return out, func() error {
+			for range in {
+				received.Add(1)
+			}
+			return nil
+		}
+	}
+
+	withTimeout := func(d time.Duration, h Handler) Handler {
+		return func(ctx context.Context, in chan any) (chan any, func() error) {
+			ctx, cancel := context.WithTimeout(ctx, d)
+			out, fn := h(ctx, in)
+			return out, func() error {
+				defer cancel()
+				return fn()
+			}
+		}
+	}
+
+	t.Run("after an error of a handler", func(t *testing.T) {
+		var handlerInput chan any
+		f := New(Input(make(chan any))) // input stays open
+		f.Add(f.FanOut(
+			func(context.Context, chan any) (chan any, func() error) {
+				out := make(chan any)
+				return out, func() error {
+					defer close(out)
+					return errors.New("failed")
+				}
+			},
+			func(ctx context.Context, in chan any) (chan any, func() error) {
+				handlerInput = in
+				return passthrough(ctx, in)
+			},
+		))
+		f.Go()
+		require.EqualError(t, f.Wait(), "failed")
+		requireClosed(t, handlerInput)
+	})
+
+	t.Run("after a cancellation, reported by Wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		f := New(Context(ctx), Input(make(chan any)))
+		f.Add(f.FanOut(passthrough, passthrough))
+		f.Go()
+		cancel()
+		require.ErrorIs(t, f.Wait(), context.Canceled)
+	})
+
+	t.Run("after a cancellation, with the outputs closed early", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		f := New(Context(ctx), Input(make(chan any)))
+		f.Add(f.FanOut(sink, sink))
+		f.Go()
+		time.Sleep(10 * time.Millisecond) // merged output is closed
+		cancel()
+		require.ErrorIs(t, f.Wait(), context.Canceled)
+	})
+
+	t.Run("after a cancellation, with handlers that return no error for it", func(t *testing.T) {
+		untilDone := func(ctx context.Context, _ chan any) (chan any, func() error) {
+			out := make(chan any)
+			return out, func() error {
+				defer close(out)
+				<-ctx.Done()
+				return nil
+			}
+		}
+		for range 1000 { // the handlers can finish before or after the copying of the input
+			ctx, cancel := context.WithCancel(context.Background())
+			f := New(Context(ctx), Input(make(chan any)))
+			f.Add(f.FanOut(untilDone, untilDone))
+			f.Go()
+			cancel()
+			require.ErrorIs(t, f.Wait(), context.Canceled)
+		}
+	})
+
+	t.Run("after a cancellation, not before the handlers", func(t *testing.T) {
+		var sending sync.WaitGroup
+		sending.Add(2)
+		var finished atomic.Int32
+		slow := func(ctx context.Context, _ chan any) (chan any, func() error) {
+			out := make(chan any)
+			return out, func() error {
+				defer close(out)
+				out <- 1 // taken by the merge, which then waits for a reader
+				sending.Done()
+				<-ctx.Done()
+				time.Sleep(20 * time.Millisecond)
+				finished.Add(1)
+				return nil
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := New(Context(ctx), Input(make(chan any)))
+		var finishedBefore int32 // number of handlers finished before the function of FanOut
+		f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
+			out, fn := f.FanOut(slow, slow)(ctx, in)
+			return out, func() error {
+				err := fn()
+				finishedBefore = finished.Load()
+				return err
+			}
+		})
+		f.Go()
+		sending.Wait()
+		cancel()
+		require.ErrorIs(t, f.Wait(), context.Canceled)
+		assert.Equal(t, int32(2), finishedBefore)
+	})
+
+	t.Run("after a timeout of a wrapping handler", func(t *testing.T) {
+		f := New(Input(make(chan any)))
+		f.Add(withTimeout(10*time.Millisecond, f.FanOut(passthrough, passthrough)))
+		f.Go()
+		require.ErrorIs(t, f.Wait(), context.DeadlineExceeded)
+	})
+
+	t.Run("after a timeout of a wrapping handler, with the outputs closed early", func(t *testing.T) {
+		f := New(Input(make(chan any)))
+		f.Add(withTimeout(10*time.Millisecond, f.FanOut(sink, sink)))
+		f.Go()
+		require.ErrorIs(t, f.Wait(), context.DeadlineExceeded)
+	})
+
+	t.Run("not before the end of input, with the outputs closed early", func(t *testing.T) {
+		received.Store(0)
+		in := make(chan any, 100)
+		for i := range cap(in) {
+			in <- i
+		}
+		close(in)
+		f := New(Input(in))
+		f.Add(withTimeout(time.Minute, f.FanOut(sink, sink)))
+		f.Go()
+		require.NoError(t, f.Wait())
+		assert.Equal(t, int32(200), received.Load())
+	})
+
+	t.Run("after all handlers have finished early", func(t *testing.T) {
+		var handlerInput chan any
+		done := func(_ context.Context, in chan any) (chan any, func() error) {
+			handlerInput = in
+			out := make(chan any)
+			return out, func() error {
+				close(out)
+				return nil
+			}
+		}
+		f := New(Input(make(chan any)))
+		f.Add(withTimeout(time.Minute, f.FanOut(done, done)))
+		f.Go()
+		require.NoError(t, f.Wait())
+		requireClosed(t, handlerInput)
+	})
+}
+
+// requireClosed checks that the channel is closed already
+func requireClosed(t *testing.T, ch chan any) {
+	t.Helper()
+	select {
+	case _, ok := <-ch:
+		require.False(t, ok)
+	default:
+		t.Fatal("channel is open")
+	}
 }
 
 func TestFlowWithInputAndSecondFlow(t *testing.T) {
@@ -312,7 +537,7 @@ func collectorHandler(ctx context.Context, ch chan any) (chOut chan any, fnRun f
 func ExampleFlow_flow() {
 
 	f := New() // create new empty Flow
-	f.Add(     // add handlers. Note: handlers can be added directly in New
+	f.Add(     // add handlers. Note: Add can be called multiple times
 
 		// generate 100 initial values.
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
@@ -385,7 +610,7 @@ func ExampleFlow_parallel() {
 
 	f := New() // create new empty Flow
 
-	// make flow with mixed singles and parallel handlers and activate
+	// make flow with mixed singles and parallel handlers
 	f.Add(
 
 		// generate 100 initial values in single handler
@@ -417,8 +642,9 @@ func ExampleFlow_parallel() {
 			return out, runFn
 		}),
 
-		// print all numbers
+		// sum all numbers
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
+			out = make(chan any, 1)
 			runFn = func() error {
 				defer close(out)
 				sum := 0
@@ -431,12 +657,14 @@ func ExampleFlow_parallel() {
 					default:
 					}
 				}
-				fmt.Printf("all done, result=%d", sum)
+				out <- sum // send result
 				return nil
 			}
 			return out, runFn
 		},
 	)
+
+	f.Go() // activate flow
 
 	// wait for all handlers to complete
 	if err := f.Wait(); err == nil {
@@ -449,7 +677,7 @@ func ExampleFlow_fanOut() {
 
 	f := New() // create new empty Flow
 
-	f.Add( // add handlers. Note: handlers can be added directly in New
+	f.Add( // add handlers. Note: Add can be called multiple times
 
 		// generate 100 ones.
 		func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
@@ -465,7 +693,7 @@ func ExampleFlow_fanOut() {
 		// each input number passed to both handlers. output channels from both handlers merged together.
 		f.FanOut(
 
-			// first handler picks odd numbers only and multiply by 2
+			// first handler picks even numbers only and multiply by 2
 			func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
 				out = make(chan any) // async handler makes its out channel
 				runFn = func() error {
@@ -475,7 +703,7 @@ func ExampleFlow_fanOut() {
 						if val%2 != 0 {
 							continue
 						}
-						f.Metrics().Inc("passed odd") // increment user-define metric "passed odd"
+						f.Metrics().Inc("passed even") // increment user-define metric "passed even"
 						select {
 						case out <- val * 2: // send result to the next stage
 						case <-ctx.Done(): // check for cancellation
@@ -487,7 +715,7 @@ func ExampleFlow_fanOut() {
 				return out, runFn
 			},
 
-			// second handler picks even numbers only and multiply by 3
+			// second handler picks odd numbers only and multiply by 3
 			func(ctx context.Context, in chan any) (out chan any, runFn func() error) {
 				out = make(chan any) // async handler makes its out channel
 				runFn = func() error {
@@ -497,7 +725,7 @@ func ExampleFlow_fanOut() {
 						if val%2 == 0 {
 							continue
 						}
-						f.Metrics().Inc("passed even") // increment user-define metric "passed even"
+						f.Metrics().Inc("passed odd") // increment user-define metric "passed odd"
 						select {
 						case out <- val * 3: // send result to the next stage
 						case <-ctx.Done(): // check for cancellation

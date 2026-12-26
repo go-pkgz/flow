@@ -8,36 +8,34 @@ import (
 
 // Cursor provides synchronous access to async data from pool's response channel
 type Cursor struct {
-	ch  chan response
-	err error
+	ch   chan any
+	errs *errStore // errors of the pool
+	err  error
 }
 
 // Next returns next result from the cursor, ok = false on completion.
 // Any error saved internally and can be returned by Err call
 func (c *Cursor) Next(ctx context.Context, v any) bool {
-	for {
-		select {
-		case resp, ok := <-c.ch:
-			if !ok {
-				return false
-			}
-			if resp.err != nil {
-				c.err = resp.err
-				continue
-			}
-
-			rv := reflect.ValueOf(v)
-			if rv.Kind() != reflect.Pointer || rv.IsNil() {
-				c.err = errors.New("value type is not pointer")
-				return false
-			}
-			dstValue := reflect.Indirect(rv)
-			dstValue.Set(reflect.ValueOf(resp.value))
-			return ok
-		case <-ctx.Done():
-			c.err = ctx.Err()
+	select {
+	case val, ok := <-c.ch:
+		if err := c.errs.get(); err != nil {
+			c.err = err
+		}
+		if !ok {
 			return false
 		}
+
+		rv := reflect.ValueOf(v)
+		if rv.Kind() != reflect.Pointer || rv.IsNil() {
+			c.err = errors.New("value type is not pointer")
+			return false
+		}
+		dstValue := reflect.Indirect(rv)
+		dstValue.Set(reflect.ValueOf(val))
+		return ok
+	case <-ctx.Done():
+		c.err = ctx.Err()
+		return false
 	}
 }
 

@@ -34,8 +34,9 @@ type Flow struct {
 	lastCh chan any       // last channel in flow
 	funcs  []func() error // all runnable functions
 
-	fanoutBuffer int       // buffer size for fanout
-	activateOnce sync.Once // prevents multiple activations of flow
+	fanoutBuffer int            // buffer size for fanout
+	fanouts      sync.WaitGroup // goroutines of FanOut, copying records to handlers
+	activateOnce sync.Once      // prevents multiple activations of flow
 }
 
 // Handler defines function type used as flow stages, implementations of handler provided by the user.
@@ -117,38 +118,70 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 
 	return func(ctx context.Context, ch chan any) (chan any, func() error) {
 
-		handlers = append([]Handler{handler}, handlers...) // add head handler to head
+		all := append([]Handler{handler}, handlers...) // add head handler to head, called once per worker by Parallel
+		registered := len(f.funcs)
 
-		inChs := make([]chan any, len(handlers))  // input channels for forked input from ch
-		outChs := make([]chan any, len(handlers)) // output channels for merging
+		inChs := make([]chan any, len(all))  // input channels for forked input from ch
+		outChs := make([]chan any, len(all)) // output channels for merging
 
-		for i := 0; i < len(handlers); i++ {
+		for i := range all {
 			inChs[i] = make(chan any, f.fanoutBuffer)             // buffered to allow async readers
 			ctxWithID := context.WithValue(ctx, CidContextKey, i) // keep i as ID for handler in context
-			out, fn := handlers[i](ctxWithID, inChs[i])           // handle forked input
+			out, fn := all[i](ctxWithID, inChs[i])                // handle forked input
 			f.funcs = append(f.funcs, fn)                         // register runnable with flow executor
 			outChs[i] = out                                       // collect all output channels
 		}
 
+		var running sync.WaitGroup // all runnable functions of the handlers
+		for i, fn := range f.funcs[registered:] {
+			if fn == nil {
+				continue
+			}
+			running.Add(1)
+			f.funcs[registered+i] = func() error {
+				defer running.Done()
+				return fn()
+			}
+		}
+
 		// broadcast every record from input channel ch to multiple, forked channels
+		f.fanouts.Add(1)
 		go func() {
+			defer f.fanouts.Done()
 			defer func() {
 				for _, in := range inChs {
 					close(in)
 				}
 			}()
 
-			for e := range ch {
-				// blocked, but buffered to allow async (optional) iteration
-				for _, in := range inChs {
-					if err := Send(ctx, in, e); err != nil {
+			for {
+				select {
+				case e, ok := <-ch:
+					if !ok {
 						return
 					}
+					// blocked, but buffered to allow async (optional) iteration
+					for _, in := range inChs {
+						if err := Send(ctx, in, e); err != nil {
+							return
+						}
+					}
+				case <-ctx.Done(): // ch may stay open after an error
+					return
 				}
 			}
 		}()
 
-		return f.merge(ctx, outChs) // returns merged chan and mergeFn. will be registered in usual way, as all handlers do
+		// returned merged chan and function will be registered in usual way, as all handlers do
+		mergeCh, mergeFn := f.merge(ctx, outChs)
+		return mergeCh, func() error {
+			err := mergeFn()
+			running.Wait() // a handler may close its output long before the end of its input, or stop later than the merge
+			if err != nil {
+				return err
+			}
+			return ctx.Err() // the handlers may take a cancellation for the end of input
+		}
 	}
 }
 
@@ -166,7 +199,9 @@ func (f *Flow) Go() *Flow {
 
 // Wait for completion, returns error if any happened in handlers.
 func (f *Flow) Wait() error {
-	return f.group.Wait()
+	err := f.group.Wait()
+	f.fanouts.Wait() // context is canceled at this point and stops them
+	return err
 }
 
 // Channel returns last (final) channel in flow. Usually consumers don't need this channel, but can be used

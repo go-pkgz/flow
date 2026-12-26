@@ -4,7 +4,7 @@ This toy example demonstrates a typical use of flow library.
 The goal is to read input files from the `data `directory and process their content concurrently. The processing
 includes filtering of short words and calculating of the total size and number of passed words. It also calculates how many times word "data" appeared.
 
-`go run example.go`
+`go run main.go`
 
 output:
 
