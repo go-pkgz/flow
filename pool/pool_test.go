@@ -344,6 +344,23 @@ func TestPoolCompletionErrorAfterCancel(t *testing.T) {
 	}
 }
 
+func TestPoolCanceledInCompletion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := New(1, func(context.Context, any, SenderFn, WorkerStore) error { return errors.New("failed") },
+		ContinueOnError, Batch(10), OnCompletion(func(ctx context.Context, _ WorkerStore) error {
+			cancel()
+			<-ctx.Done()
+			return nil
+		}))
+	cursor, err := p.Go(ctx)
+	require.NoError(t, err)
+	p.Submit(1)
+	p.Close() // the batch is not full, the record is processed after Close
+	require.NoError(t, p.Wait(context.Background()), "only the cursor returns the error of a record")
+	assert.False(t, cursor.Next(context.Background(), new(any)))
+	require.EqualError(t, cursor.Err(), "worker 0 failed in flush: failed")
+}
+
 // ownDone has a channel of its own, so contexts derived from it are canceled later, in another goroutine
 type ownDone struct {
 	context.Context

@@ -263,11 +263,11 @@ func (p *Workers) Metrics() *flow.Metrics {
 func (p *Workers) flush(ctx context.Context, id int, ch chan any) (err error) {
 	for _, v := range p.buf[id] {
 		if e := p.workerFn(ctx, v, p.sendResponseFn(ctx, ch), p.store[id]); e != nil {
-			err = fmt.Errorf("worker %d failed in flush: %w", id, e)
+			recErr := fmt.Errorf("worker %d failed in flush: %w", id, e)
 			if !p.continueOnError {
-				return err
+				return recErr
 			}
-			p.errs.set(err)
+			p.errs.set(recErr) // the cursor returns the error
 		}
 	}
 	p.buf[id] = p.buf[id][:0] // reset size to 0
