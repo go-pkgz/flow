@@ -411,7 +411,7 @@ func TestFlowWithTimeout(t *testing.T) {
 	defer cancel()
 
 	const workers = 40
-	var processed int64
+	var processed atomic.Int64
 	proceed := make(chan struct{}, workers) // releases as many inputs as there are workers and no more
 
 	slowHandler := func(ctx context.Context, ch chan any) (chan any, func() error) {
@@ -428,7 +428,7 @@ func TestFlowWithTimeout(t *testing.T) {
 				case <-proceed:
 				}
 
-				atomic.AddInt64(&processed, 1)
+				processed.Add(1)
 				if err := Send(ctx, resCh, inp); err != nil {
 					return err
 				}
@@ -451,7 +451,7 @@ func TestFlowWithTimeout(t *testing.T) {
 
 	assert.EqualError(t, f.Go().Wait(), "context deadline exceeded")
 	// the deadline aborts the flow, the 100 seeded inputs are never drained
-	assert.True(t, atomic.LoadInt64(&processed) <= workers, "processed %d", atomic.LoadInt64(&processed))
+	assert.True(t, processed.Load() <= workers, "processed %d", processed.Load())
 }
 
 func TestFlowParallelWaitsForWorkers(t *testing.T) {
