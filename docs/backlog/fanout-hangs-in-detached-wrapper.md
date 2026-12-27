@@ -9,8 +9,8 @@ added: 2026-12-26
 source stays open without sending anything.
 
 `Wait` waits for the copying of records to end. The copying stops when the source is closed or its context is
-canceled, and the end of the flow doesn't cancel a detached context. `Parallel` has its own context for the copying
-and cancels it when its workers have ended, see `TestFlowParallelStopsReadingWithDetachedWrapper`. The same in
-`FanOut` should fix it. Not tried yet.
+canceled, and the end of the flow doesn't cancel a detached context. Stopping it once all functions of the flow have
+ended should fix it. Stopping it when the handlers of `FanOut` end is too early, because the source may still send
+records that fit into their buffers.
 
 Seen while reviewing https://github.com/go-pkgz/flow/pull/20, which didn't cause it.

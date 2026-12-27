@@ -9,9 +9,9 @@ added: 2026-12-26
 runnable one. This happens even with a source that is already filled and closed. `Parallel` supports such handlers.
 
 `FanOut` calls all handlers first and starts to copy the records to their channels after that, so the first read
-waits forever. `Parallel` starts the copying before it creates the workers.
+waits forever. The workers of `Parallel` read the source directly.
 
-Starting `distribute` before the handlers are called should be enough for a handler that reads one record. It is not
+Starting `broadcast` before the handlers are called should be enough for a handler that reads one record. It is not
 enough for one that reads more: the channel of the second handler fills up (one record by default) before that handler
 is called, and the copying blocks on it. Not tried yet.
 

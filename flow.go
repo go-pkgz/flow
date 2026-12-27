@@ -19,10 +19,8 @@
 package flow
 
 import (
-	"cmp"
 	"context"
 	"log"
-	"slices"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -30,17 +28,15 @@ import (
 
 // Flow object with list of all runnable functions and common context
 type Flow struct {
-	group  *errgroup.Group // all handlers runs in this errgroup
-	ctx    context.Context // context used for cancellation
-	parent context.Context // context set by the user, canceled before ctx
+	group *errgroup.Group // all handlers runs in this errgroup
+	ctx   context.Context // context used for cancellation
 
 	lastCh chan any       // last channel in flow
 	funcs  []func() error // all runnable functions
 
-	fanoutBuffer int               // buffer size for fanout
-	copies       []<-chan struct{} // closed when Parallel or FanOut ends copying records to handlers
-	stopCopies   []func()          // stop copying to workers without a runnable function, for a failed flow
-	activateOnce sync.Once         // prevents multiple activations of flow
+	fanoutBuffer int            // buffer size for fanout
+	fanouts      sync.WaitGroup // goroutines of FanOut, copying records to handlers
+	activateOnce sync.Once      // prevents multiple activations of flow
 }
 
 // Handler defines function type used as flow stages, implementations of handler provided by the user.
@@ -65,7 +61,6 @@ func New(options ...Option) *Flow {
 		opt(&result)
 	}
 
-	result.parent = result.ctx
 	wg, ctx := errgroup.WithContext(result.ctx)
 	result.ctx = context.WithValue(ctx, MetricsContextKey, NewMetrics())
 	result.group = wg
@@ -90,12 +85,7 @@ func (f *Flow) Add(handlers ...Handler) *Flow {
 
 // Parallel is a decorator, converts & adopts single handler to concurrently executed (parallel) handler.
 // First it makes multiple handlers, registers all of them with common input channel as workers
-// and then merges their output channels into single out channel (fan-in).
-// It can read one record ahead of the workers and lose it if they stop before the end of the input. Parallel nested in
-// another Parallel does the same for its own workers. If all workers have a runnable function, a cancellation ends the
-// reading of the input, so a source outside the flow has to be canceled too. A stage before Parallel has to send with
-// Send or watch the context in another way, otherwise it can block forever, and Wait never returns. If a worker has no
-// runnable function, the reading goes on until the input is closed or Wait gets an error.
+// and then merges their output channels into single out channel (fan-in)
 func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 
 	if concurrent <= 1 { // not really parallel
@@ -103,41 +93,18 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 	}
 
 	return func(ctx context.Context, ch chan any) (chan any, func() error) {
-		var in chan any // stays nil if there is no input
-		var copied <-chan struct{}
-		unread := func(context.Context) error { return nil }
-		inCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
-		if ch != nil {
-			in = make(chan any)
-			copied, unread = f.distribute(inCtx, ch, []chan any{in}) // before the workers, a non-async one reads at once
-		}
-
 		outChs := make([]chan any, 0, concurrent)
 		registered := len(f.funcs)
 		for n := range concurrent {
 			ctxWithID := context.WithValue(ctx, CidContextKey, n) // put n as id to context for parallel handlers
-			out, fn := handler(ctxWithID, in)                     // all parallel handlers read from the same channel
+			out, fn := handler(ctxWithID, ch)                     // all parallel handlers read from the same lastCh
 			f.funcs = append(f.funcs, fn)                         // register runnable with flow executor
 			outChs = append(outChs, out)
-		}
-		// a worker without a runnable function, nested ones included, can read in its own goroutine, and the flow doesn't
-		// know when it ends. The copying for it goes on until the input is closed or the flow fails
-		async := !slices.ContainsFunc(f.funcs[registered:], func(fn func() error) bool { return fn == nil })
-		if ch != nil && async {
-			cancel, unregister := stop, context.AfterFunc(ctx, stop)
-			stop = func() { unregister(); cancel() } // ctx of a wrapper can outlive the flow
-			f.copies = append(f.copies, copied)
-		}
-		if ch != nil && !async {
-			f.stopCopies = append(f.stopCopies, func() { stop(); <-copied })
 		}
 
 		waitWorkers := f.trackHandlers(f.funcs[registered:])
 		mergeCh, mergeFn := f.merge(ctx, outChs)
 		return mergeCh, func() error { // will be registered in usual way, as all handlers do
-			if async {
-				defer stop()
-			}
 			err := mergeFn()
 			done := make(chan struct{})
 			go func() {
@@ -147,14 +114,15 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 			select {
 			case <-done:
 			case <-ctx.Done():
+				// if only a wrapper canceled, its error may have to stop the flow before the workers can end
+				if f.ctx.Err() != nil {
+					<-done
+				}
 			}
-			// if only a wrapper canceled, its error may have to stop the flow before the workers can end.
-			// Checked in this order, as a cancellation of the flow gets to its own contexts first
-			if ctxErr := ctx.Err(); ctxErr != nil && f.canceled() == nil {
-				return cmp.Or(err, ctxErr)
+			if err != nil {
+				return err
 			}
-			<-done
-			return cmp.Or(err, unread(ctx))
+			return ctx.Err() // the workers may take a cancellation for the end of input
 		}
 	}
 }
@@ -181,52 +149,18 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 
 		// include workers registered by nested handlers such as Parallel
 		waitHandlers := f.trackHandlers(f.funcs[registered:])
-		copied, unread := f.distribute(ctx, ch, inChs)
-		f.copies = append(f.copies, copied)
+		f.fanouts.Add(1)
+		go f.broadcast(ctx, ch, inChs)
+
 		mergeCh, mergeFn := f.merge(ctx, outChs)
 		return mergeCh, func() error {
 			err := mergeFn()
 			waitHandlers() // a handler can keep reading after closing its output
-
-			// in this order, as a cancellation of the flow gets to its own contexts first
-			ctxErr, flowErr := ctx.Err(), f.canceled()
-			if err != nil || flowErr == nil {
-				return cmp.Or(err, ctxErr) // the error of a wrapper has to stop the flow
+			if err != nil {
+				return err
 			}
-			return unread(ctx)
+			return ctx.Err() // the handlers may take a cancellation for the end of input
 		}
-	}
-}
-
-// distribute starts to send the records of src to all inputs and closes them after the last one, then it closes copied.
-// unread is for the time after the handlers have ended: if the flow is canceled and they didn't get the whole src,
-// it returns the error. The error of the context of the stage comes first, as a wrapper may have timed out before.
-func (f *Flow) distribute(ctx context.Context, src chan any, inputs []chan any) (
-	copied <-chan struct{}, unread func(stageCtx context.Context) error) {
-
-	done := make(chan struct{})
-	result := make(chan error, 1)
-	go func() {
-		defer close(done)
-		result <- f.broadcast(ctx, src, inputs) // before the handlers get to the end of input
-		for _, in := range inputs {
-			close(in)
-		}
-	}()
-
-	return done, func(stageCtx context.Context) error {
-		flowErr := f.canceled()
-		if flowErr == nil || src == nil { // there is nothing to read in the first stage of a flow without Input
-			return nil
-		}
-		select {
-		case err := <-result:
-			if err == nil && !slices.ContainsFunc(inputs, func(in chan any) bool { return len(in) > 0 }) {
-				return nil
-			}
-		default: // the broadcast is not over
-		}
-		return cmp.Or(stageCtx.Err(), flowErr) // a handler could take the cancellation for the end of input
 	}
 }
 
@@ -246,29 +180,29 @@ func (f *Flow) trackHandlers(fns []func() error) func() {
 	return running.Wait
 }
 
-// broadcast sends each record of src to all inputs. Returns an error if the context was canceled before src ended.
-func (f *Flow) broadcast(ctx context.Context, src chan any, inputs []chan any) error {
+func (f *Flow) broadcast(ctx context.Context, src chan any, inputs []chan any) {
+	defer f.fanouts.Done()
+	defer func() {
+		for _, in := range inputs {
+			close(in)
+		}
+	}()
+
 	for {
 		select {
 		case <-ctx.Done(): // the source may stay open after an error
-			return ctx.Err()
+			return
 		case e, ok := <-src:
 			if !ok {
-				return cmp.Or(f.canceled(), ctx.Err()) // the previous stage may have closed it because of the cancellation
+				return
 			}
 			for _, in := range inputs {
 				if err := Send(ctx, in, e); err != nil {
-					return err
+					return
 				}
 			}
 		}
 	}
-}
-
-// canceled returns the error of a canceled flow. The context of the user is canceled before the one derived from it,
-// so a source that watches it can close its channel in between.
-func (f *Flow) canceled() error {
-	return cmp.Or(f.parent.Err(), f.ctx.Err())
 }
 
 // Go activates flow. Should be called exactly once after all handlers added, next calls ignored.
@@ -286,14 +220,7 @@ func (f *Flow) Go() *Flow {
 // Wait for completion, returns error if any happened in handlers.
 func (f *Flow) Wait() error {
 	err := f.group.Wait()
-	if err != nil { // without an error, workers can still read the rest of the input
-		for _, stopCopy := range f.stopCopies {
-			stopCopy()
-		}
-	}
-	for _, copied := range f.copies {
-		<-copied // context is canceled at this point and stops it
-	}
+	f.fanouts.Wait() // context is canceled at this point and stops them
 	return err
 }
 
@@ -326,9 +253,7 @@ func (f *Flow) merge(ctx context.Context, chs []chan any) (mergeCh chan any, mer
 				return nil
 			})
 		}
-		// the handlers may take a cancellation for the end of input. Checked before mergeCh is closed, as its reader
-		// may cancel once it has got everything
-		return cmp.Or(gr.Wait(), ctx.Err(), f.canceled())
+		return gr.Wait()
 	}
 	return mergeCh, mergeFn
 }
@@ -356,10 +281,7 @@ func Send(ctx context.Context, ch chan any, e any) error {
 // Shortcut for read-or-fail-on-cancel most handlers implement.
 func Recv(ctx context.Context, ch chan any) (any, error) {
 	select {
-	case val, ok := <-ch:
-		if !ok {
-			return nil, ctx.Err() // may be closed because of the cancellation
-		}
+	case val := <-ch:
 		return val, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
