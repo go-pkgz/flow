@@ -1026,6 +1026,41 @@ func TestFlowParallelWithoutRunFunction(t *testing.T) {
 	}
 }
 
+func TestFlowParallelWithoutRunFunctionStopsReadingOnError(t *testing.T) {
+	for name, records := range map[string]int{"idle input": 0, "record waiting for a worker": 1} {
+		t.Run(name, func(t *testing.T) {
+			input, fail := make(chan any), make(chan struct{})
+			var workersInput chan any
+			f := New(Input(input))
+			f.Add(f.Parallel(2, func(ctx context.Context, in chan any) (chan any, func() error) {
+				workersInput = in
+				out := make(chan any)
+				go func() {
+					defer close(out)
+					<-ctx.Done()
+				}()
+				return out, nil
+			}), func(context.Context, chan any) (chan any, func() error) {
+				return make(chan any), func() error {
+					<-fail
+					return errors.New("oh my")
+				}
+			}).Go()
+			for range records {
+				input <- 1
+			}
+			close(fail)
+			require.EqualError(t, f.Wait(), "oh my")
+			select {
+			case _, ok := <-workersInput:
+				require.False(t, ok)
+			default:
+				t.Fatal("Parallel goes on reading after an error")
+			}
+		})
+	}
+}
+
 func TestFlowFanOutCanceledWithoutInput(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
