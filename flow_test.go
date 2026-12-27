@@ -655,7 +655,7 @@ func TestFlowCanceledAfterLastRecord(t *testing.T) {
 
 func TestFlowParallelCanceledBeforeOutputsClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	f := New(Context(ctx), Input(make(chan any)))
+	f := New(Context(ctx))
 	f.Add(f.Parallel(2, func(ctx context.Context, _ chan any) (chan any, func() error) {
 		out := make(chan any)
 		return out, func() error {
@@ -667,6 +667,67 @@ func TestFlowParallelCanceledBeforeOutputsClose(t *testing.T) {
 	f.Go()
 	cancel()
 	require.Equal(t, context.Canceled, f.Wait())
+}
+
+func TestFlowParallelCanceledWithUnreadInput(t *testing.T) {
+	record := make(chan any, 1)
+	record <- 1
+	closed := make(chan any)
+	close(closed)
+	tests := []struct {
+		name  string
+		input chan any
+		err   error
+	}{
+		{name: "record left", input: record, err: context.Canceled},
+		{name: "open and idle", input: make(chan any), err: context.Canceled},
+		{name: "read to its end", input: closed},
+		{name: "no input"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := New(Context(ctx), Input(tt.input))
+			f.Add(f.Parallel(2, func(ctx context.Context, _ chan any) (chan any, func() error) {
+				out := make(chan any)
+				close(out)
+				return out, func() error {
+					<-ctx.Done()
+					return nil
+				}
+			}))
+			f.Go()
+			_, ok := <-f.Channel()
+			require.False(t, ok)
+			cancel()
+			require.Equal(t, tt.err, f.Wait())
+		})
+	}
+}
+
+func TestFlowFanOutCanceledWithoutInput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := New(Context(ctx))
+	source := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any, 1)
+		out <- 1
+		close(out)
+		return out, func() error {
+			<-ctx.Done()
+			return nil
+		}
+	}
+	f.Add(f.FanOut(source, source))
+	f.Go()
+	received := 0
+	for range f.Channel() {
+		received++
+	}
+	require.Equal(t, 2, received)
+	cancel()
+	require.NoError(t, f.Wait())
 }
 
 func TestFlowFanOutCanceledWithUnreadRecords(t *testing.T) {

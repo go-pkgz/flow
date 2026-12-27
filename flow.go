@@ -123,7 +123,18 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 				return cmp.Or(err, ctxErr)
 			}
 			<-done
-			return err
+			flowErr := f.ctx.Err()
+			if err != nil || flowErr == nil || ch == nil { // no input to read if the workers are the first stage
+				return err
+			}
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					return nil // read to its end, or closed by a previous stage that has to report the cancellation
+				}
+			default:
+			}
+			return flowErr
 		}
 	}
 }
@@ -169,6 +180,9 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 			ctxErr, flowErr := ctx.Err(), f.ctx.Err()
 			if err != nil || flowErr == nil {
 				return cmp.Or(err, ctxErr) // the error of a wrapper has to stop the flow
+			}
+			if ch == nil {
+				return nil // no input to read if the handlers are the first stage
 			}
 			select {
 			case e := <-broadcastErr:
