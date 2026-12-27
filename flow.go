@@ -130,7 +130,9 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 			select {
 			case _, ok := <-ch:
 				if !ok {
-					return nil // read to its end, or closed by a previous stage that has to report the cancellation
+					// read to its end. An input closed because of the cancellation looks the same: a previous stage has to
+					// report the cancellation itself, a source outside the flow doesn't
+					return nil
 				}
 			default:
 			}
