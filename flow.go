@@ -119,7 +119,10 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 					<-done
 				}
 			}
-			return err
+			if err != nil {
+				return err
+			}
+			return ctx.Err() // the workers may take a cancellation for the end of input
 		}
 	}
 }
