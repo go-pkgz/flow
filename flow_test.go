@@ -541,15 +541,18 @@ func TestFlowParallelTimeoutOfWrapper(t *testing.T) {
 		}
 	}
 	tests := []struct {
-		name     string
-		worker   func(ctx context.Context, in, out chan any)
-		returned error // by the function of Parallel
+		name   string
+		worker func(ctx context.Context, in, out chan any)
 	}{
 		{name: "with records waiting for the next stage", worker: func(_ context.Context, in, out chan any) {
 			out <- 1 // taken by the merge, which then waits for a reader
 			<-in     // closed by the source
 			close(out)
-		}, returned: context.DeadlineExceeded},
+		}},
+		{name: "with workers that return no error for it", worker: func(ctx context.Context, _, out chan any) {
+			<-ctx.Done()
+			close(out)
+		}},
 		{name: "before the outputs are closed", worker: func(ctx context.Context, in, out chan any) {
 			if CID(ctx) == 0 {
 				<-ctx.Done()
@@ -567,7 +570,6 @@ func TestFlowParallelTimeoutOfWrapper(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := New()
-			var returned error
 			f.Add(source, func(ctx context.Context, in chan any) (chan any, func() error) {
 				ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 				out, fn := f.Parallel(2, func(ctx context.Context, in chan any) (chan any, func() error) {
@@ -579,8 +581,7 @@ func TestFlowParallelTimeoutOfWrapper(t *testing.T) {
 				})(ctx, in)
 				return out, func() error {
 					defer cancel()
-					returned = fn()
-					return ctx.Err()
+					return fn()
 				}
 			})
 			f.Go()
@@ -588,8 +589,7 @@ func TestFlowParallelTimeoutOfWrapper(t *testing.T) {
 			go func() { done <- f.Wait() }()
 			select {
 			case err := <-done:
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				assert.Equal(t, tt.returned, returned)
+				require.Equal(t, context.DeadlineExceeded, err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("the timeout didn't stop the flow")
 			}
