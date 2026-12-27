@@ -421,7 +421,7 @@ func TestPoolCanceledBeforeFlush(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
 		var processed []any
 		p := New(1, func(_ context.Context, v any, _ SenderFn, _ WorkerStore) error {
-			if len(processed) == 0 {
+			if v == 2 {
 				close(started)
 				<-release
 			}
@@ -466,6 +466,86 @@ func TestPoolCanceledDuringFlush(t *testing.T) {
 			require.ErrorIs(t, p.Wait(context.Background()), context.Canceled)
 		})
 	}
+}
+
+func TestPoolCanceledDuringBatch(t *testing.T) {
+	run := func(t *testing.T, submits int, opts ...Option) (calls []any, err error) {
+		opts = append(opts, OnCompletion(func(context.Context, WorkerStore) error {
+			t.Error("completion called after the cancellation")
+			return nil
+		}))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		submitted := make(chan struct{})
+		p := New(1, func(_ context.Context, v any, _ SenderFn, _ WorkerStore) error {
+			calls = append(calls, v)
+			<-submitted
+			if v == 2 {
+				cancel()
+			}
+			return nil
+		}, opts...)
+		_, err = p.Go(ctx)
+		require.NoError(t, err)
+		for i := range submits {
+			p.Submit(i + 1)
+		}
+		p.Close()
+		close(submitted)
+		err = p.Wait(context.Background())
+		return calls, err
+	}
+
+	for _, tt := range []struct {
+		name    string
+		submits int
+		opts    []Option
+	}{
+		{name: "full batch", submits: 4, opts: []Option{Batch(4), WorkerChanSize(1)}},
+		{name: "last partial batch", submits: 3, opts: []Option{Batch(4)}},
+		{name: "batches in the queue", submits: 40, opts: []Option{Batch(2), WorkerChanSize(20)}},
+		{name: "single records in the queue", submits: 20, opts: []Option{WorkerChanSize(20)}},
+	} {
+		for name, opts := range map[string][]Option{"fail fast": nil, "continue on error": {ContinueOnError}} {
+			t.Run(tt.name+", "+name, func(t *testing.T) {
+				for range 20 { // the queue and the cancellation can both be ready, any of them can win
+					calls, err := run(t, tt.submits, append(opts, tt.opts...)...)
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, []any{1, 2}, calls)
+				}
+			})
+		}
+	}
+}
+
+func TestPoolErrorStopsBatchOfOtherWorker(t *testing.T) {
+	started := make(chan struct{})
+	var calls []any
+	p := New(2, func(ctx context.Context, v any, _ SenderFn, _ WorkerStore) error {
+		if v == "fails" {
+			<-started
+			return errors.New("failed")
+		}
+		calls = append(calls, v)
+		if v == 1 {
+			close(started)
+			<-ctx.Done()
+		}
+		return nil
+	}, Batch(3), WorkerChanSize(1), ChunkFn(func(v any) string {
+		if v == "fails" {
+			return "a" // the second worker
+		}
+		return "d" // the first worker
+	}))
+	_, err := p.Go(context.Background())
+	require.NoError(t, err)
+	for _, v := range []any{1, 2, 3, "fails"} {
+		p.Submit(v)
+	}
+	p.Close()
+	require.ErrorContains(t, p.Wait(context.Background()), "failed")
+	assert.Equal(t, []any{1}, calls)
 }
 
 func TestPoolError(t *testing.T) {

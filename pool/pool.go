@@ -244,6 +244,9 @@ func (p *Workers) runBatch(ctx context.Context, id int, batch []any, where strin
 	out := p.respCh
 	send := func(v any) error { return flow.Send(ctx, out, v) }
 	for _, v := range batch {
+		if err := ctx.Err(); err != nil { // can be canceled in the middle of a batch, or before the worker takes it
+			return err
+		}
 		if err := p.workerFn(ctx, v, send, p.store[id]); err != nil {
 			err = fmt.Errorf("worker %d failed%s: %w", id, where, err)
 			if !p.continueOnError {
@@ -257,15 +260,12 @@ func (p *Workers) runBatch(ctx context.Context, id int, batch []any, where strin
 
 // flush processes the last partial batch before calling the worker's completion function.
 func (p *Workers) flush(ctx context.Context, id int) error {
-	if err := ctx.Err(); err != nil { // closed input can win the select over cancellation
-		return err
-	}
 	if err := p.runBatch(ctx, id, p.buf[id], " in flush"); err != nil {
 		return err
 	}
 	p.buf[id] = p.buf[id][:0]
 
-	if err := ctx.Err(); err != nil || p.completeFn == nil {
+	if err := ctx.Err(); err != nil || p.completeFn == nil { // closed input can win the select over cancellation
 		return err
 	}
 	err := p.completeFn(ctx, p.store[id])
