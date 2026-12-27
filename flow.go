@@ -19,8 +19,10 @@
 package flow
 
 import (
+	"cmp"
 	"context"
 	"log"
+	"slices"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -114,15 +116,14 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 			select {
 			case <-done:
 			case <-ctx.Done():
-				// if only a wrapper canceled, its error may have to stop the flow before the workers can end
-				if f.ctx.Err() != nil {
-					<-done
-				}
 			}
-			if err != nil {
-				return err
+			// if only a wrapper canceled, its error may have to stop the flow before the workers can end.
+			// Checked in this order, as a cancellation of the flow gets to f.ctx first
+			if ctxErr := ctx.Err(); ctxErr != nil && f.ctx.Err() == nil {
+				return cmp.Or(err, ctxErr)
 			}
-			return ctx.Err() // the workers may take a cancellation for the end of input
+			<-done
+			return err
 		}
 	}
 }
@@ -150,16 +151,37 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 		// include workers registered by nested handlers such as Parallel
 		waitHandlers := f.trackHandlers(f.funcs[registered:])
 		f.fanouts.Add(1)
-		go f.broadcast(ctx, ch, inChs)
+		broadcastErr := make(chan error, 1)
+		go func() {
+			defer f.fanouts.Done()
+			broadcastErr <- f.broadcast(ctx, ch, inChs) // before the handlers get to the end of input
+			for _, in := range inChs {
+				close(in)
+			}
+		}()
 
 		mergeCh, mergeFn := f.merge(ctx, outChs)
 		return mergeCh, func() error {
 			err := mergeFn()
 			waitHandlers() // a handler can keep reading after closing its output
-			if err != nil {
-				return err
+
+			// in this order, as a cancellation of the flow gets to f.ctx first
+			ctxErr, flowErr := ctx.Err(), f.ctx.Err()
+			if err != nil || flowErr == nil {
+				return cmp.Or(err, ctxErr) // the error of a wrapper has to stop the flow
 			}
-			return ctx.Err() // the handlers may take a cancellation for the end of input
+			select {
+			case e := <-broadcastErr:
+				if e != nil {
+					return e // the handlers took it for the end of input
+				}
+			default:
+				return flowErr // the broadcast is not over
+			}
+			if slices.ContainsFunc(inChs, func(in chan any) bool { return len(in) > 0 }) {
+				return flowErr // a handler took the cancellation for the end of input
+			}
+			return nil
 		}
 	}
 }
@@ -180,25 +202,19 @@ func (f *Flow) trackHandlers(fns []func() error) func() {
 	return running.Wait
 }
 
-func (f *Flow) broadcast(ctx context.Context, src chan any, inputs []chan any) {
-	defer f.fanouts.Done()
-	defer func() {
-		for _, in := range inputs {
-			close(in)
-		}
-	}()
-
+// broadcast sends each record of src to all inputs. Returns an error if the context was canceled before src ended.
+func (f *Flow) broadcast(ctx context.Context, src chan any, inputs []chan any) error {
 	for {
 		select {
 		case <-ctx.Done(): // the source may stay open after an error
-			return
+			return ctx.Err()
 		case e, ok := <-src:
 			if !ok {
-				return
+				return cmp.Or(f.ctx.Err(), ctx.Err()) // the previous stage may have closed it because of the cancellation
 			}
 			for _, in := range inputs {
 				if err := Send(ctx, in, e); err != nil {
-					return
+					return err
 				}
 			}
 		}
@@ -253,7 +269,9 @@ func (f *Flow) merge(ctx context.Context, chs []chan any) (mergeCh chan any, mer
 				return nil
 			})
 		}
-		return gr.Wait()
+		// the handlers may take a cancellation for the end of input. Checked before mergeCh is closed, as its reader
+		// may cancel once it has got everything
+		return cmp.Or(gr.Wait(), f.ctx.Err(), ctx.Err())
 	}
 	return mergeCh, mergeFn
 }

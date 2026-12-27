@@ -597,6 +597,204 @@ func TestFlowParallelTimeoutOfWrapper(t *testing.T) {
 	}
 }
 
+func TestFlowCanceledAfterLastRecord(t *testing.T) {
+	source := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			for i := range 10 {
+				if err := Send(ctx, out, i); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	tests := []struct {
+		name   string
+		copies int // of each record
+		add    func(f *Flow, h Handler) Handler
+	}{
+		{name: "Parallel", copies: 1, add: func(f *Flow, h Handler) Handler { return f.Parallel(2, h) }},
+		{name: "FanOut", copies: 2, add: func(f *Flow, h Handler) Handler { return f.FanOut(h, h) }},
+		{name: "FanOut of Parallel", copies: 2, add: func(f *Flow, h Handler) Handler { return f.FanOut(f.Parallel(2, h), h) }},
+		{name: "Parallel of FanOut", copies: 2, add: func(f *Flow, h Handler) Handler { return f.Parallel(2, f.FanOut(h, h)) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := New(Context(ctx))
+			f.Add(source, tt.add(f, func(ctx context.Context, in chan any) (chan any, func() error) {
+				out := make(chan any)
+				return out, func() error {
+					for e := range in {
+						if err := Send(ctx, out, e); err != nil {
+							return err
+						}
+					}
+					close(out)
+					<-ctx.Done() // still running when the reader cancels
+					return nil
+				}
+			}))
+			f.Go()
+			received := map[any]int{}
+			for e := range f.Channel() {
+				received[e]++
+			}
+			cancel()
+			require.NoError(t, f.Wait())
+			assert.Len(t, received, 10)
+			for e, n := range received {
+				assert.Equal(t, tt.copies, n, "record %v", e)
+			}
+		})
+	}
+}
+
+func TestFlowParallelCanceledBeforeOutputsClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := New(Context(ctx), Input(make(chan any)))
+	f.Add(f.Parallel(2, func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			<-ctx.Done()
+			return nil
+		}
+	}))
+	f.Go()
+	cancel()
+	require.Equal(t, context.Canceled, f.Wait())
+}
+
+func TestFlowFanOutCanceledWithUnreadRecords(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := New(Context(ctx))
+	handler := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		close(out)
+		return out, func() error {
+			<-ctx.Done() // with the record in the buffer of the input
+			return nil
+		}
+	}
+	f.Add(func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			return Send(ctx, out, 1)
+		}
+	}, f.FanOut(handler, handler))
+	f.Go()
+	for range f.Channel() {
+		t.Error("unexpected record")
+	}
+	f.fanouts.Wait() // the broadcast is over
+	cancel()
+	require.Equal(t, context.Canceled, f.Wait())
+}
+
+func TestFlowFanOutTimeoutOfWrapperAfterBroadcast(t *testing.T) {
+	f := New(Input(make(chan any)))
+	ended := make(chan struct{})
+	f.Add(
+		func(ctx context.Context, _ chan any) (chan any, func() error) {
+			out := make(chan any)
+			close(out)
+			return out, func() error {
+				<-ctx.Done() // ends only when the flow is canceled
+				return ctx.Err()
+			}
+		},
+		func(ctx context.Context, in chan any) (chan any, func() error) {
+			ctx, cancel := context.WithCancel(ctx)
+			handler := func(ctx context.Context, in chan any) (chan any, func() error) {
+				out := make(chan any)
+				return out, func() error {
+					<-in
+					close(out)
+					<-ctx.Done()
+					return nil
+				}
+			}
+			out, fn := f.FanOut(handler, handler)(ctx, in)
+			go func() {
+				<-ended
+				cancel()
+			}()
+			return out, fn
+		},
+	)
+	f.Go()
+	_, ok := <-f.Channel()
+	require.False(t, ok)
+	f.fanouts.Wait()
+	close(ended)
+	done := make(chan error, 1)
+	go func() { done <- f.Wait() }()
+	select {
+	case err := <-done:
+		require.Equal(t, context.Canceled, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancellation of the wrapper didn't stop the flow")
+	}
+}
+
+func TestFlowFanOutCanceledWithDetachedWrapper(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := New(Context(ctx), Input(make(chan any)))
+	f.Add(func(flowCtx context.Context, in chan any) (chan any, func() error) {
+		detached, cancelWrapper := context.WithCancel(context.WithoutCancel(flowCtx))
+		handler := func(context.Context, chan any) (chan any, func() error) {
+			out := make(chan any)
+			close(out)
+			return out, func() error {
+				<-flowCtx.Done()
+				return nil
+			}
+		}
+		out, fn := f.FanOut(handler, handler)(detached, in)
+		return out, func() error {
+			defer cancelWrapper() // nothing else ends the broadcast
+			return fn()
+		}
+	})
+	f.Go()
+	_, ok := <-f.Channel()
+	require.False(t, ok)
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.Wait() }()
+	select {
+	case err := <-done:
+		require.Equal(t, context.Canceled, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("FanOut waits for its broadcast")
+	}
+}
+
+func TestFlowBroadcastCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	open, closed := make(chan any), make(chan any)
+	close(closed)
+	for range 100 { // a select takes a random one if both the context and the source are ready
+		record := make(chan any, 1)
+		record <- 1
+		f := New()
+		require.Equal(t, context.Canceled, f.broadcast(ctx, open, nil))
+		require.Equal(t, context.Canceled, f.broadcast(ctx, closed, nil), "the source may be closed because of the cancellation")
+		require.Equal(t, context.Canceled, f.broadcast(ctx, record, []chan any{make(chan any)}))
+	}
+
+	// a stage before a wrapper can see the cancellation of the flow first
+	f := New(Context(ctx))
+	require.Equal(t, context.Canceled, f.broadcast(context.Background(), closed, nil))
+}
+
 // merge blocks sending to the next stage until the flow canceled, the stage below never reads
 func TestFlowParallelCanceledOnMerge(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
