@@ -39,6 +39,7 @@ type Flow struct {
 
 	fanoutBuffer int               // buffer size for fanout
 	copies       []<-chan struct{} // closed when Parallel or FanOut ends copying records to handlers
+	stopCopies   []func()          // stop copying to workers without a runnable function, for a failed flow
 	activateOnce sync.Once         // prevents multiple activations of flow
 }
 
@@ -92,8 +93,9 @@ func (f *Flow) Add(handlers ...Handler) *Flow {
 // and then merges their output channels into single out channel (fan-in).
 // It can read one record ahead of the workers and lose it if they stop before the end of the input. Parallel nested in
 // another Parallel does the same for its own workers. If all workers have a runnable function, a cancellation ends the
-// reading of the input, so a source outside the flow has to be canceled too. Otherwise, the reading goes on until the
-// input is closed.
+// reading of the input, so a source outside the flow has to be canceled too. A stage before Parallel has to send with
+// Send or watch the context in another way, otherwise it can block forever, and Wait never returns. If a worker has no
+// runnable function, the reading goes on until the input is closed or Wait gets an error.
 func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 
 	if concurrent <= 1 { // not really parallel
@@ -119,12 +121,15 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 			outChs = append(outChs, out)
 		}
 		// a worker without a runnable function, nested ones included, can read in its own goroutine, and the flow doesn't
-		// know when it ends. The copying for it goes on until the input is closed
+		// know when it ends. The copying for it goes on until the input is closed or the flow fails
 		async := !slices.ContainsFunc(f.funcs[registered:], func(fn func() error) bool { return fn == nil })
 		if ch != nil && async {
 			cancel, unregister := stop, context.AfterFunc(ctx, stop)
 			stop = func() { unregister(); cancel() } // ctx of a wrapper can outlive the flow
 			f.copies = append(f.copies, copied)
+		}
+		if ch != nil && !async {
+			f.stopCopies = append(f.stopCopies, func() { stop(); <-copied })
 		}
 
 		waitWorkers := f.trackHandlers(f.funcs[registered:])
@@ -281,6 +286,11 @@ func (f *Flow) Go() *Flow {
 // Wait for completion, returns error if any happened in handlers.
 func (f *Flow) Wait() error {
 	err := f.group.Wait()
+	if err != nil { // without an error, workers can still read the rest of the input
+		for _, stopCopy := range f.stopCopies {
+			stopCopy()
+		}
+	}
 	for _, copied := range f.copies {
 		<-copied // context is canceled at this point and stops it
 	}
