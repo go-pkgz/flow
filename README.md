@@ -20,8 +20,10 @@ the input channel, processes data, sends results to the output channel and close
 - Any `Handler` can run in multiple concurrent goroutines (workers) by using the `Parallel` decorator. 
 - `FanOut` allows to pass multiple handlers in broadcast mode, i.e., each handler gets every input record. Outputs
 from these handlers merged into single output channel.
-- Processing error detected as return error value from user's handler func. Such error interrupts all other
-running handlers gracefully and won't keep any goroutine running/leaking. 
+- Processing error detected as return error value from user's handler func. Such error cancels the context of all other
+running handlers. A handler that ranges over an open, idle input can keep `Wait` blocked. `FanOut` can stay blocked
+reading such an input even after `Wait` returns. `FanOut` can also stop reading after a cancellation or a timeout, and a
+source that is still sending can then keep `Wait` blocked.
 - Each `Flow` object can be executed only once.
 - `Handler` should handle context cancellation as a termination signal.
 

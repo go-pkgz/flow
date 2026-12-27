@@ -151,232 +151,6 @@ func TestFlowParallelFanOut(t *testing.T) {
 	}
 }
 
-func TestFlowFanOutStops(t *testing.T) {
-	// the usual handler, a closed input is the end of data for it
-	passthrough := func(ctx context.Context, in chan any) (chan any, func() error) {
-		out := make(chan any)
-		return out, func() error {
-			defer close(out)
-			for e := range in {
-				if err := Send(ctx, out, e); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
-
-	// closes its output at the start and counts the records
-	var received atomic.Int32
-	sink := func(_ context.Context, in chan any) (chan any, func() error) {
-		out := make(chan any)
-		close(out)
-		return out, func() error {
-			for range in {
-				received.Add(1)
-			}
-			return nil
-		}
-	}
-
-	withTimeout := func(d time.Duration, h Handler) Handler {
-		return func(ctx context.Context, in chan any) (chan any, func() error) {
-			ctx, cancel := context.WithTimeout(ctx, d)
-			out, fn := h(ctx, in)
-			return out, func() error {
-				defer cancel()
-				return fn()
-			}
-		}
-	}
-
-	t.Run("after an error of a handler", func(t *testing.T) {
-		var handlerInput chan any
-		f := New(Input(make(chan any))) // input stays open
-		f.Add(f.FanOut(
-			func(context.Context, chan any) (chan any, func() error) {
-				out := make(chan any)
-				return out, func() error {
-					defer close(out)
-					return errors.New("failed")
-				}
-			},
-			func(ctx context.Context, in chan any) (chan any, func() error) {
-				handlerInput = in
-				return passthrough(ctx, in)
-			},
-		))
-		f.Go()
-		require.EqualError(t, f.Wait(), "failed")
-		requireClosed(t, handlerInput)
-	})
-
-	t.Run("after a cancellation, reported by Wait", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		f := New(Context(ctx), Input(make(chan any)))
-		f.Add(f.FanOut(passthrough, passthrough))
-		f.Go()
-		cancel()
-		require.ErrorIs(t, f.Wait(), context.Canceled)
-	})
-
-	t.Run("after a cancellation, with the outputs closed early", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		f := New(Context(ctx), Input(make(chan any)))
-		f.Add(f.FanOut(sink, sink))
-		f.Go()
-		time.Sleep(10 * time.Millisecond) // merged output is closed
-		cancel()
-		require.ErrorIs(t, f.Wait(), context.Canceled)
-	})
-
-	t.Run("after a cancellation, with handlers that return no error for it", func(t *testing.T) {
-		untilDone := func(ctx context.Context, _ chan any) (chan any, func() error) {
-			out := make(chan any)
-			return out, func() error {
-				defer close(out)
-				<-ctx.Done()
-				return nil
-			}
-		}
-		for range 1000 { // the handlers can finish before or after the copying of the input
-			ctx, cancel := context.WithCancel(context.Background())
-			f := New(Context(ctx), Input(make(chan any)))
-			f.Add(f.FanOut(untilDone, untilDone))
-			f.Go()
-			cancel()
-			require.ErrorIs(t, f.Wait(), context.Canceled)
-		}
-	})
-
-	t.Run("after a cancellation, not before the handlers", func(t *testing.T) {
-		var sending sync.WaitGroup
-		sending.Add(2)
-		var finished atomic.Int32
-		slow := func(ctx context.Context, _ chan any) (chan any, func() error) {
-			out := make(chan any)
-			return out, func() error {
-				defer close(out)
-				out <- 1 // taken by the merge, which then waits for a reader
-				sending.Done()
-				<-ctx.Done()
-				time.Sleep(20 * time.Millisecond)
-				finished.Add(1)
-				return nil
-			}
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		f := New(Context(ctx), Input(make(chan any)))
-		var finishedBefore int32 // number of handlers finished before the function of FanOut
-		f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
-			out, fn := f.FanOut(slow, slow)(ctx, in)
-			return out, func() error {
-				err := fn()
-				finishedBefore = finished.Load()
-				return err
-			}
-		})
-		f.Go()
-		sending.Wait()
-		cancel()
-		require.ErrorIs(t, f.Wait(), context.Canceled)
-		assert.Equal(t, int32(2), finishedBefore)
-	})
-
-	t.Run("after a timeout of a wrapping handler", func(t *testing.T) {
-		f := New(Input(make(chan any)))
-		f.Add(withTimeout(10*time.Millisecond, f.FanOut(passthrough, passthrough)))
-		f.Go()
-		require.ErrorIs(t, f.Wait(), context.DeadlineExceeded)
-	})
-
-	t.Run("after a timeout of a wrapping handler, with the outputs closed early", func(t *testing.T) {
-		f := New(Input(make(chan any)))
-		f.Add(withTimeout(10*time.Millisecond, f.FanOut(sink, sink)))
-		f.Go()
-		require.ErrorIs(t, f.Wait(), context.DeadlineExceeded)
-	})
-
-	t.Run("not before the end of input, with the outputs closed early", func(t *testing.T) {
-		received.Store(0)
-		in := make(chan any, 100)
-		for i := range cap(in) {
-			in <- i
-		}
-		close(in)
-		f := New(Input(in))
-		f.Add(withTimeout(time.Minute, f.FanOut(sink, sink)))
-		f.Go()
-		require.NoError(t, f.Wait())
-		assert.Equal(t, int32(200), received.Load())
-	})
-
-	t.Run("after a nested Parallel worker finishes with its output already closed", func(t *testing.T) {
-		release, finished := make(chan struct{}), make(chan any)
-		worker := func(ctx context.Context, _ chan any) (chan any, func() error) {
-			out := make(chan any)
-			return out, func() error {
-				close(out)
-				if CID(ctx) == 1 {
-					<-release
-					close(finished)
-				}
-				return nil
-			}
-		}
-
-		in := make(chan any)
-		close(in)
-		f := New()
-		out, run := f.FanOut(f.Parallel(2, worker), passthrough)(f.ctx, in)
-		f.Go()
-		go func() {
-			select {
-			case <-out: // the merge is done, the nested worker can finish
-			case <-time.After(5 * time.Second):
-				t.Error("merged output is still open")
-			}
-			time.Sleep(20 * time.Millisecond) // run returns in this time if it does not wait for the worker
-			close(release)
-		}()
-
-		err := run()
-		requireClosed(t, finished) // check FanOut itself before Wait joins all workers
-		require.NoError(t, err)
-		require.NoError(t, f.Wait())
-	})
-
-	t.Run("after all handlers have finished early", func(t *testing.T) {
-		var handlerInput chan any
-		done := func(_ context.Context, in chan any) (chan any, func() error) {
-			handlerInput = in
-			out := make(chan any)
-			return out, func() error {
-				close(out)
-				return nil
-			}
-		}
-		f := New(Input(make(chan any)))
-		f.Add(withTimeout(time.Minute, f.FanOut(done, done)))
-		f.Go()
-		require.NoError(t, f.Wait())
-		requireClosed(t, handlerInput)
-	})
-}
-
-// requireClosed checks that the channel is closed already
-func requireClosed(t *testing.T, ch chan any) {
-	t.Helper()
-	select {
-	case _, ok := <-ch:
-		require.False(t, ok)
-	default:
-		t.Fatal("channel is open")
-	}
-}
-
 func TestFlowWithInputAndSecondFlow(t *testing.T) {
 
 	inp := make(chan any, 100)
@@ -454,171 +228,322 @@ func TestFlowWithTimeout(t *testing.T) {
 	assert.True(t, processed.Load() <= workers, "processed %d", processed.Load())
 }
 
-func TestFlowParallelWaitsForWorkers(t *testing.T) {
-	release, returned := make(chan struct{}), make(chan struct{})
-	var finished atomic.Int32
-	worker := func(ctx context.Context, _ chan any) (chan any, func() error) {
-		out := make(chan any)
-		return out, func() error {
-			close(out) // the worker goes on after closing its output
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-release:
-				finished.Add(1)
-				return nil
-			}
-		}
-	}
-
-	f := New(Input(make(chan any)))
-	f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
-		ctx, cancel := context.WithCancel(ctx)
-		out, fn := f.Parallel(4, worker)(ctx, in)
-		return out, func() error {
-			defer cancel()
-			defer close(returned)
-			return fn()
-		}
-	})
-	f.Go()
-	_, ok := <-f.Channel()
-	require.False(t, ok, "the output doesn't wait for the workers")
-	select {
-	case <-returned:
-		t.Error("the function of Parallel returned before its workers")
-	case <-time.After(20 * time.Millisecond):
-	}
-	close(release)
-	require.NoError(t, f.Wait())
-	assert.Equal(t, int32(4), finished.Load())
-}
-
-func TestFlowParallelCanceledBeforeOutputsClose(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	f := New(Context(ctx))
-	f.Add(f.Parallel(2, func(ctx context.Context, _ chan any) (chan any, func() error) {
-		out := make(chan any)
-		return out, func() error {
-			defer close(out)
-			<-ctx.Done()
-			return nil
-		}
-	}))
-	f.Go()
-	cancel()
-	require.Equal(t, context.Canceled, f.Wait())
-}
-
-func TestFlowParallelCancellationOfWrapperAfterOutputsClose(t *testing.T) {
-	sourceEnded, outputsClosed := make(chan struct{}), make(chan struct{})
-	f := New()
-	f.Add(func(ctx context.Context, _ chan any) (chan any, func() error) {
-		return make(chan any), func() error {
-			defer close(sourceEnded)
-			<-ctx.Done() // ends only when the flow is canceled
-			return nil
-		}
-	}, func(ctx context.Context, in chan any) (chan any, func() error) {
-		ctx, cancel := context.WithCancel(ctx)
-		go func() {
-			<-outputsClosed
-			cancel()
-		}()
-		return f.Parallel(2, func(context.Context, chan any) (chan any, func() error) {
-			out := make(chan any)
-			close(out)
-			return out, func() error {
-				<-sourceEnded
-				return nil
-			}
-		})(ctx, in)
-	}).Go()
-	_, ok := <-f.Channel()
-	require.False(t, ok)
-	close(outputsClosed)
+func waitFor(t *testing.T, f *Flow) error {
+	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- f.Wait() }()
 	select {
 	case err := <-done:
-		require.Equal(t, context.Canceled, err)
+		return err
 	case <-time.After(5 * time.Second):
-		t.Fatal("the cancellation of the wrapper didn't stop the flow")
+		t.Fatal("Wait doesn't return")
+		return nil
 	}
 }
 
-func TestFlowCanceledAfterTimeoutOfWrapper(t *testing.T) {
+func TestFlowWrapperCancelsAfterStageReturns(t *testing.T) {
 	for name, stage := range map[string]func(f *Flow, h Handler) Handler{
 		"Parallel": func(f *Flow, h Handler) Handler { return f.Parallel(2, h) },
 		"FanOut":   func(f *Flow, h Handler) Handler { return f.FanOut(h, h) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			release := make(chan struct{})
-			f := New(Context(ctx), Input(make(chan any)))
+			in := make(chan any)
+			close(in)
+			f := New(Input(in))
 			f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
-				ctx, cancelWrapper := context.WithTimeout(ctx, 0)
-				out, fn := stage(f, func(context.Context, chan any) (chan any, func() error) {
+				ctx, cancel := context.WithCancel(ctx)
+				out, fn := stage(f, func(ctx context.Context, _ chan any) (chan any, func() error) {
 					out := make(chan any)
 					return out, func() error {
-						<-release
 						close(out)
+						<-ctx.Done()
 						return nil
 					}
 				})(ctx, in)
 				return out, func() error {
-					defer cancelWrapper()
+					defer cancel()
 					return fn()
 				}
 			}).Go()
-			cancel()
-			close(release)
-			require.Equal(t, context.DeadlineExceeded, f.Wait())
+			require.NoError(t, waitFor(t, f))
 		})
 	}
 }
 
-func TestFlowFanOutCanceledAfterTimeoutOfWrapperWithClosedOutputs(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	wrapperCtx, timeout := context.WithCancel(context.Background())
-	release := make(chan struct{})
-	handler := func(context.Context, chan any) (chan any, func() error) {
+func TestFlowFanOutReadsLastRecordAfterCancellation(t *testing.T) {
+	source := func(ctx context.Context, _ chan any) (chan any, func() error) {
 		out := make(chan any)
-		close(out)
 		return out, func() error {
-			<-release
+			defer close(out)
+			<-ctx.Done()
+			out <- "total"
 			return nil
 		}
 	}
-	f := New(Context(ctx), Input(make(chan any)))
-	f.Add(func(_ context.Context, in chan any) (chan any, func() error) {
-		return f.FanOut(handler, handler)(timedOutCtx{wrapperCtx}, in)
-	}).Go()
-	_, ok := <-f.Channel()
-	require.False(t, ok)
-	timeout()
-	cancel()
-	close(release)
-	require.Equal(t, context.DeadlineExceeded, f.Wait())
+	drain := func(_ context.Context, in chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			for range in {
+			}
+			return nil
+		}
+	}
+	failed := func(context.Context, chan any) (chan any, func() error) {
+		return make(chan any), func() error { return errors.New("failed") }
+	}
+	f := New()
+	f.Add(source, f.FanOut(drain, drain), failed).Go()
+	require.EqualError(t, waitFor(t, f), "failed")
 }
 
-func TestFlowParallelStopsReadingWithDetachedWrapper(t *testing.T) {
-	f := New(Input(make(chan any)))
-	f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
-		return f.Parallel(2, func(context.Context, chan any) (chan any, func() error) {
+func TestFlowFanOutKeepsResultsAfterTimeoutOfNestedParallel(t *testing.T) {
+	const records = 100
+	ended := make(chan struct{})
+	in := make(chan any)
+	close(in)
+	f := New(Input(in))
+	limited := func(ctx context.Context, in chan any) (chan any, func() error) {
+		ctx, cancel := context.WithTimeout(ctx, 0)
+		out, fn := f.Parallel(2, func(ctx context.Context, _ chan any) (chan any, func() error) {
 			out := make(chan any)
-			close(out)
-			return out, func() error { return nil }
-		})(context.WithoutCancel(ctx), in)
-	})
-	f.Go()
-	done := make(chan error, 1)
-	go func() { done <- f.Wait() }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Parallel goes on reading after the end of the flow")
+			return out, func() error {
+				defer close(out)
+				<-ctx.Done()
+				return nil
+			}
+		})(ctx, in)
+		return out, func() error {
+			defer close(ended)
+			defer cancel()
+			return fn()
+		}
+	}
+	sender := func(context.Context, chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			<-ended
+			for i := range records {
+				out <- i
+			}
+			return nil
+		}
+	}
+	f.Add(f.FanOut(limited, sender)).Go()
+	received := make(chan int, 1)
+	go func() {
+		count := 0
+		for range f.Channel() {
+			count++
+		}
+		received <- count
+	}()
+	require.NoError(t, waitFor(t, f))
+	require.Equal(t, records, <-received)
+}
+
+func TestFlowWaitsForWorkersWithClosedOutputs(t *testing.T) {
+	for name, stage := range map[string]func(f *Flow, h Handler) Handler{
+		"Parallel": func(f *Flow, h Handler) Handler { return f.Parallel(2, h) },
+		"FanOut":   func(f *Flow, h Handler) Handler { return f.FanOut(h, h) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			var finished atomic.Int32
+			in := make(chan any)
+			close(in)
+			f := New(Input(in))
+			f.Add(stage(f, func(context.Context, chan any) (chan any, func() error) {
+				out := make(chan any)
+				return out, func() error {
+					close(out)
+					<-release
+					finished.Add(1)
+					return nil
+				}
+			})).Go()
+			select {
+			case _, ok := <-f.Channel():
+				require.False(t, ok)
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("the output waits for the workers")
+			}
+			done := make(chan error, 1)
+			go func() { done <- f.Wait() }()
+			select {
+			case <-done:
+				close(release)
+				t.Fatal("Wait returned before the workers")
+			case <-time.After(20 * time.Millisecond):
+			}
+			close(release)
+			require.NoError(t, <-done)
+			assert.Equal(t, int32(2), finished.Load())
+		})
+	}
+}
+
+func TestFlowTimeoutOfWrapperWithPendingRecord(t *testing.T) {
+	source := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	for name, stage := range map[string]func(f *Flow, h Handler) Handler{
+		"Parallel": func(f *Flow, h Handler) Handler { return f.Parallel(2, h) },
+		"FanOut":   func(f *Flow, h Handler) Handler { return f.FanOut(h, h) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := New()
+			f.Add(source, func(ctx context.Context, in chan any) (chan any, func() error) {
+				ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+				out, fn := stage(f, func(_ context.Context, in chan any) (chan any, func() error) {
+					out := make(chan any)
+					return out, func() error {
+						defer close(out)
+						out <- 1
+						<-in
+						return nil
+					}
+				})(ctx, in)
+				return out, func() error {
+					defer cancel()
+					return fn()
+				}
+			}).Go()
+			require.Equal(t, context.DeadlineExceeded, waitFor(t, f))
+		})
+	}
+}
+
+func TestFlowEndsWithDetachedWrapper(t *testing.T) {
+	for name, stage := range map[string]func(f *Flow, h Handler) Handler{
+		"Parallel": func(f *Flow, h Handler) Handler { return f.Parallel(2, h) },
+		"FanOut":   func(f *Flow, h Handler) Handler { return f.FanOut(h, h) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := make(chan any)
+			defer close(in)
+			f := New(Input(in))
+			f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
+				return stage(f, func(context.Context, chan any) (chan any, func() error) {
+					out := make(chan any)
+					close(out)
+					return out, func() error { return nil }
+				})(context.WithoutCancel(ctx), in)
+			}).Go()
+			require.NoError(t, waitFor(t, f))
+		})
+	}
+}
+
+func TestFlowFanOutKeepsResultsAfterTimeoutOfNestedFanOut(t *testing.T) {
+	const records = 1000
+	expired := make(chan struct{})
+	in := make(chan any)
+	f := New(Input(in))
+	limited := func(ctx context.Context, in chan any) (chan any, func() error) {
+		ctx, cancel := context.WithTimeout(ctx, 0)
+		drain := func(_ context.Context, in chan any) (chan any, func() error) {
+			out := make(chan any)
+			return out, func() error {
+				defer close(out)
+				for range in {
+				}
+				return nil
+			}
+		}
+		out, fn := f.FanOut(drain, drain)(ctx, in)
+		return out, func() error {
+			defer cancel()
+			<-ctx.Done()
+			close(expired)
+			return fn()
+		}
+	}
+	sender := func(context.Context, chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			defer close(in)
+			<-expired
+			for i := range records {
+				out <- i
+			}
+			return nil
+		}
+	}
+	f.Add(f.FanOut(limited, sender)).Go()
+	received := make(chan int, 1)
+	go func() {
+		count := 0
+		for range f.Channel() {
+			count++
+		}
+		received <- count
+	}()
+	require.NoError(t, waitFor(t, f))
+	require.Equal(t, records, <-received)
+}
+
+func TestFlowCanceledAfterLastRecord(t *testing.T) {
+	source := func(ctx context.Context, _ chan any) (chan any, func() error) {
+		out := make(chan any)
+		return out, func() error {
+			defer close(out)
+			for i := range 10 {
+				if err := Send(ctx, out, i); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	tests := []struct {
+		name   string
+		copies int
+		add    func(f *Flow, h Handler) Handler
+	}{
+		{name: "Parallel", copies: 1, add: func(f *Flow, h Handler) Handler { return f.Parallel(2, h) }},
+		{name: "FanOut", copies: 2, add: func(f *Flow, h Handler) Handler { return f.FanOut(h, h) }},
+		{name: "FanOut of Parallel", copies: 2, add: func(f *Flow, h Handler) Handler { return f.FanOut(f.Parallel(2, h), h) }},
+		{name: "Parallel of FanOut", copies: 2, add: func(f *Flow, h Handler) Handler { return f.Parallel(2, f.FanOut(h, h)) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := New(Context(ctx))
+			f.Add(source, tt.add(f, func(ctx context.Context, in chan any) (chan any, func() error) {
+				out := make(chan any)
+				return out, func() error {
+					for e := range in {
+						if err := Send(ctx, out, e); err != nil {
+							return err
+						}
+					}
+					close(out)
+					<-ctx.Done()
+					return nil
+				}
+			}))
+			f.Go()
+			received := map[any]int{}
+			for e := range f.Channel() {
+				received[e]++
+			}
+			cancel()
+			require.NoError(t, f.Wait())
+			assert.Len(t, received, 10)
+			for e, n := range received {
+				assert.Equal(t, tt.copies, n, "record %v", e)
+			}
+		})
 	}
 }
 
@@ -759,109 +684,6 @@ func TestFlowParallelReadsTheRestAfterCancellation(t *testing.T) {
 				require.EqualError(t, err, tt.wantErr)
 			case <-time.After(5 * time.Second):
 				t.Fatal("Wait doesn't return")
-			}
-		})
-	}
-}
-
-func TestFlowParallelCanceledWaitsForWorkers(t *testing.T) {
-	var sending sync.WaitGroup
-	sending.Add(2)
-	var finished atomic.Int32
-	worker := func(ctx context.Context, _ chan any) (chan any, func() error) {
-		out := make(chan any)
-		return out, func() error {
-			defer close(out)
-			out <- 1 // taken by the merge, which then waits for a reader
-			sending.Done()
-			<-ctx.Done()
-			time.Sleep(20 * time.Millisecond)
-			finished.Add(1)
-			return nil
-		}
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	f := New(Context(ctx), Input(make(chan any)))
-	var finishedBefore int32 // number of workers finished before the function of Parallel
-	f.Add(func(ctx context.Context, in chan any) (chan any, func() error) {
-		out, fn := f.Parallel(2, worker)(ctx, in)
-		return out, func() error {
-			err := fn()
-			finishedBefore = finished.Load()
-			return err
-		}
-	})
-	f.Go()
-	sending.Wait()
-	cancel()
-	require.ErrorIs(t, f.Wait(), context.Canceled)
-	assert.Equal(t, int32(2), finishedBefore)
-}
-
-func TestFlowParallelTimeoutOfWrapper(t *testing.T) {
-	// ends only when the flow is canceled
-	source := func(ctx context.Context, _ chan any) (chan any, func() error) {
-		out := make(chan any)
-		return out, func() error {
-			defer close(out)
-			<-ctx.Done()
-			return ctx.Err()
-		}
-	}
-	tests := []struct {
-		name   string
-		worker func(ctx context.Context, in, out chan any)
-	}{
-		{name: "with records waiting for the next stage", worker: func(_ context.Context, in, out chan any) {
-			out <- 1 // taken by the merge, which then waits for a reader
-			<-in     // closed by the source
-			close(out)
-		}},
-		{name: "with workers that return no error for it", worker: func(ctx context.Context, _, out chan any) {
-			<-ctx.Done()
-			close(out)
-		}},
-		{name: "before the outputs are closed", worker: func(ctx context.Context, in, out chan any) {
-			if CID(ctx) == 0 {
-				<-ctx.Done()
-				close(out)
-				return
-			}
-			close(out)
-			<-in // closed by the source
-		}},
-		{name: "after the outputs are closed", worker: func(_ context.Context, in, out chan any) {
-			close(out)
-			<-in // closed by the source
-		}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := New()
-			f.Add(source, func(ctx context.Context, in chan any) (chan any, func() error) {
-				ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-				out, fn := f.Parallel(2, func(ctx context.Context, in chan any) (chan any, func() error) {
-					out := make(chan any)
-					return out, func() error {
-						tt.worker(ctx, in, out)
-						return nil
-					}
-				})(ctx, in)
-				return out, func() error {
-					defer cancel()
-					return fn()
-				}
-			})
-			f.Go()
-			done := make(chan error, 1)
-			go func() { done <- f.Wait() }()
-			select {
-			case err := <-done:
-				require.Equal(t, context.DeadlineExceeded, err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("the timeout didn't stop the flow")
 			}
 		})
 	}
@@ -1217,14 +1039,4 @@ func ExampleFlow_fanOut() {
 		fmt.Printf("all done, result=%v, odd=%d, even=%d",
 			<-f.Channel(), f.Metrics().Get("passed odd"), f.Metrics().Get("passed even"))
 	}
-}
-
-// timedOutCtx reports its cancellation as a timeout, for a timeout at a given moment.
-type timedOutCtx struct{ context.Context }
-
-func (c timedOutCtx) Err() error {
-	if c.Context.Err() != nil {
-		return context.DeadlineExceeded
-	}
-	return nil
 }

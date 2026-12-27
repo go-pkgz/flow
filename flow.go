@@ -10,8 +10,10 @@
 // FanOut allows to pass multiple handlers in the broadcast mode, i.e., each handler gets every input record.
 // Outputs from these handlers merged and combined into a single output channel.
 //
-// Processing error detected as return error value from user's handler func. Such error interrupts all other
-// running handlers gracefully and won't keep any goroutine running/leaking.
+// Processing error detected as return error value from user's handler func. Such error cancels the context of all other
+// running handlers. A handler that ranges over an open, idle input can keep Wait blocked. FanOut can stay blocked reading
+// such an input even after Wait returns. FanOut can also stop reading after a cancellation or a timeout, and a source that
+// is still sending can then keep Wait blocked.
 //
 // Each Flow object can be executed only once.
 //
@@ -34,9 +36,8 @@ type Flow struct {
 	lastCh chan any       // last channel in flow
 	funcs  []func() error // all runnable functions
 
-	fanoutBuffer int            // buffer size for fanout
-	fanouts      sync.WaitGroup // goroutines of FanOut, copying records to handlers
-	activateOnce sync.Once      // prevents multiple activations of flow
+	fanoutBuffer int       // buffer size for fanout
+	activateOnce sync.Once // prevents multiple activations of flow
 }
 
 // Handler defines function type used as flow stages, implementations of handler provided by the user.
@@ -94,7 +95,6 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 
 	return func(ctx context.Context, ch chan any) (chan any, func() error) {
 		outChs := make([]chan any, 0, concurrent)
-		registered := len(f.funcs)
 		for n := range concurrent {
 			ctxWithID := context.WithValue(ctx, CidContextKey, n) // put n as id to context for parallel handlers
 			out, fn := handler(ctxWithID, ch)                     // all parallel handlers read from the same lastCh
@@ -102,28 +102,7 @@ func (f *Flow) Parallel(concurrent int, handler Handler) Handler {
 			outChs = append(outChs, out)
 		}
 
-		waitWorkers := f.trackHandlers(f.funcs[registered:])
-		mergeCh, mergeFn := f.merge(ctx, outChs)
-		return mergeCh, func() error { // will be registered in usual way, as all handlers do
-			err := mergeFn()
-			done := make(chan struct{})
-			go func() {
-				waitWorkers() // a worker can keep reading after closing its output
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-ctx.Done():
-				// if only a wrapper canceled, its error may have to stop the flow before the workers can end
-				if f.ctx.Err() != nil {
-					<-done
-				}
-			}
-			if err != nil {
-				return err
-			}
-			return ctx.Err() // the workers may take a cancellation for the end of input
-		}
+		return f.merge(ctx, outChs)
 	}
 }
 
@@ -139,7 +118,6 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 		inChs := make([]chan any, len(all))
 		outChs := make([]chan any, len(all))
 
-		registered := len(f.funcs)
 		for i, h := range all {
 			inChs[i] = make(chan any, f.fanoutBuffer)
 			out, fn := h(context.WithValue(ctx, CidContextKey, i), inChs[i])
@@ -147,61 +125,25 @@ func (f *Flow) FanOut(handler Handler, handlers ...Handler) Handler {
 			outChs[i] = out
 		}
 
-		// include workers registered by nested handlers such as Parallel
-		waitHandlers := f.trackHandlers(f.funcs[registered:])
-		f.fanouts.Add(1)
-		go f.broadcast(ctx, ch, inChs)
+		go func() {
+			defer func() {
+				for _, in := range inChs {
+					close(in)
+				}
+			}()
 
-		mergeCh, mergeFn := f.merge(ctx, outChs)
-		return mergeCh, func() error {
-			err := mergeFn()
-			waitHandlers() // a handler can keep reading after closing its output
-			if err != nil {
-				return err
-			}
-			return ctx.Err() // the handlers may take a cancellation for the end of input
-		}
-	}
-}
-
-// trackHandlers wraps the runnable functions in place and returns a wait function.
-func (f *Flow) trackHandlers(fns []func() error) func() {
-	var running sync.WaitGroup
-	for i, fn := range fns {
-		if fn == nil {
-			continue
-		}
-		running.Add(1)
-		fns[i] = func() error {
-			defer running.Done()
-			return fn()
-		}
-	}
-	return running.Wait
-}
-
-func (f *Flow) broadcast(ctx context.Context, src chan any, inputs []chan any) {
-	defer f.fanouts.Done()
-	defer func() {
-		for _, in := range inputs {
-			close(in)
-		}
-	}()
-
-	for {
-		select {
-		case <-ctx.Done(): // the source may stay open after an error
-			return
-		case e, ok := <-src:
-			if !ok {
-				return
-			}
-			for _, in := range inputs {
-				if err := Send(ctx, in, e); err != nil {
-					return
+			// a cancellation doesn't stop the wait for the next record, a source sending without the context needs a reader.
+			// a failed Send ends the copying and leaves the source without a reader.
+			for e := range ch {
+				for _, in := range inChs {
+					if err := Send(ctx, in, e); err != nil {
+						return
+					}
 				}
 			}
-		}
+		}()
+
+		return f.merge(ctx, outChs)
 	}
 }
 
@@ -219,9 +161,7 @@ func (f *Flow) Go() *Flow {
 
 // Wait for completion, returns error if any happened in handlers.
 func (f *Flow) Wait() error {
-	err := f.group.Wait()
-	f.fanouts.Wait() // context is canceled at this point and stops them
-	return err
+	return f.group.Wait()
 }
 
 // Channel returns last (final) channel in flow. Usually consumers don't need this channel, but can be used
